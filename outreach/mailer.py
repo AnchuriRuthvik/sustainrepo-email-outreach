@@ -21,22 +21,75 @@ OPT_OUT = "PS: If you'd rather not hear from me again, just reply \"opt out\" an
 FONT = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.6;color:#1f2933"
 
 
+BULLET_RE = re.compile(r"^[ \t]*[*\-\u2022\u2013][ \t]+(.+?)[ \t]*$")
+
+
+def split_bullets(text: str) -> list[tuple[str, list[str] | str]]:
+    """Split text into ("text", str) and ("list", [items]) blocks.
+
+    A bullet is a line starting with "* ", "- ", "\u2022 " or "\u2013 ". Draft cells use stars; the email shows real bullets.
+    """
+    blocks: list[tuple[str, list[str] | str]] = []
+    para: list[str] = []
+    items: list[str] = []
+
+    def flush_para() -> None:
+        if para:
+            blocks.append(("text", "\n".join(para)))
+            para.clear()
+
+    def flush_items() -> None:
+        if items:
+            blocks.append(("list", list(items)))
+            items.clear()
+
+    for line in text.split("\n"):
+        m = BULLET_RE.match(line)
+        if m:
+            flush_para()
+            items.append(m.group(1))
+        else:
+            flush_items()
+            para.append(line)
+    flush_items()
+    flush_para()
+    return blocks
+
+
+def plain_with_bullets(text: str) -> str:
+    out = []
+    for kind, val in split_bullets(text):
+        out.append("\n".join(f"\u2022 {i}" for i in val) if kind == "list" else val)
+    return "\n".join(out)
+
+
 def build_message(*, sender_email: str, sender_name: str, to_email: str, subject: str, body: str) -> EmailMessage:
     body = body.strip()
     # Drop a sign-off if a draft already carries one, so the signature never doubles.
     body = re.sub(r"\n\s*(thanks\s*(&|and)\s*regards|best\s+regards|regards),?\s*\n.*$", "", body,
                   flags=re.I | re.S).strip()
-    plain = f"{body}\n\n{SIGNATURE}\n\n{OPT_OUT}"
+    plain = f"{plain_with_bullets(body)}\n\n{SIGNATURE}\n\n{OPT_OUT}"
 
     def to_html(text: str) -> str:
         return html.escape(text).replace("\n", "<br>\n")
+
+    def body_html(text: str) -> str:
+        parts = []
+        for kind, val in split_bullets(text):
+            if kind == "list":
+                lis = "".join(f"<li style=\"margin:0 0 4px 0\">{html.escape(i)}</li>" for i in val)
+                parts.append(f"<ul style=\"margin:8px 0;padding-left:22px\">{lis}</ul>")
+            else:
+                parts.append(to_html(val.strip("\n")) if val.strip("\n") else "")
+        # Paragraph text keeps its own <br> line breaks; lists sit between them without extra blank lines.
+        return "".join(p if p.startswith("<ul") else (p + "<br>\n" if p else "") for p in parts)
 
     site_link = '<a href="https://www.sustainrepo.com">www.sustainrepo.com</a>'
     sig_html = to_html(SIGNATURE).replace("www.sustainrepo.com", site_link)
     html_body = (
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head>"
         f"<body style=\"{FONT}\">"
-        f"<div>{to_html(body)}</div>"
+        f"<div>{body_html(body)}</div>"
         f"<div style=\"margin-top:20px\">{sig_html}</div>"
         f"<div style=\"margin-top:24px;font-size:12px;color:#6b7280\">{to_html(OPT_OUT)}</div>"
         "</body></html>"

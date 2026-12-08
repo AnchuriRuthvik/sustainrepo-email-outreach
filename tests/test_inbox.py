@@ -99,3 +99,13 @@ def test_bounce_matches_any_address_ever_emailed():
     assert ev.kind == "bounce" and ev.emails == ["partner@firm.com"]
     # but a partner's normal mail is not an outreach reply
     assert inbox.classify(msg("partner@firm.com", "Re: deal", "ok"), CONTACTED, ME, everyone) is None
+
+
+def test_star_bullets_become_real_bullets_in_text_and_html():
+    body = "Hi Sir,\n\nWe can help:\n* CBAM reporting\n- PCF for customers\n* ERP data pull\n\nWorth a 15-minute walkthrough?"
+    m = mailer.build_message(sender_email=ME, sender_name="Ruthvik Anchuri", to_email="a@b.com", subject="s", body=body)
+    plain = m.get_body(("plain",)).get_content()
+    html = m.get_body(("html",)).get_content()
+    assert "• CBAM reporting\n• PCF for customers\n• ERP data pull" in plain
+    assert "* CBAM" not in plain and "* CBAM" not in html
+    assert html.count("<li") == 3 and "<ul" in html and "Worth a 15-minute walkthrough?" in html
