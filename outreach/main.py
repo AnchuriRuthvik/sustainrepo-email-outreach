@@ -10,6 +10,7 @@ Each run:
 
 from __future__ import annotations
 
+import os
 import sys
 import traceback
 from datetime import datetime, timedelta
@@ -122,6 +123,9 @@ def send_one(sheet: Sheet, cfg, data: dict, settings: rules.Settings, now: datet
         return
     if settings.dry_run:
         rules.add_dry_runs(ctx, data.get("activity", []), now.date())
+    rules.add_followups_to_ctx(ctx, data.get("activity", []), now.date())
+    if send_followup(sheet, cfg, data, settings, ctx, now, log):
+        return
     go, why = rules.should_send_now(now, settings, ctx)
     if not go:
         log.append(f"no send: {why}")
@@ -165,6 +169,42 @@ def send_one(sheet: Sheet, cfg, data: dict, settings: rules.Settings, now: datet
     log.append(f"sent to {lead.email}")
 
 
+def send_followup(sheet: Sheet, cfg, data: dict, settings: rules.Settings, ctx, now: datetime,
+                  log: list[str]) -> bool:
+    """Send one due follow-up, in the same thread as the first email. True if this run is used up."""
+    due = rules.due_followups(data["contacts"], data["companies"], data["bulk"], data.get("activity", []),
+                              ctx, settings, now)
+    if not due:
+        return False
+    ok, why = rules.window_ok(now, settings, ctx)
+    if not ok:
+        log.append(f"{len(due)} follow-up(s) due, not sent: {why}")
+        return False
+    f = due[0]
+    subject = f.subject if f.subject.lower().startswith("re:") else f"Re: {f.subject}"
+    label = f"{subject} (follow-up {f.number}, {f.source} row {f.row})"
+    if settings.dry_run:
+        log.append(f"dry run: would send {label} to {f.email}")
+        return False
+    parent = mailer.find_sent_message_id(host=cfg.imap_host, user=cfg.sender_email, password=cfg.sender_password,
+                                         to_email=f.email, subject=f.subject)
+    msg = mailer.build_message(sender_email=cfg.sender_email, sender_name=cfg.sender_name, to_email=f.email,
+                               subject=subject, body=rules.followup_body(f), in_reply_to=parent,
+                               quote=(f.first_sent.strftime("%d %b %Y, %H:%M"), f.body))
+    # Log first, so a crash after sending can never cause a second follow-up.
+    sheet.append("activity", [[fmt(now), "follow-up", f.email, f.company, label + ("" if parent else " [not threaded]")]])
+    try:
+        mailer.send(msg, host=cfg.smtp_host, port=cfg.smtp_port, user=cfg.sender_email, password=cfg.sender_password)
+    except Exception as e:  # noqa: BLE001
+        sheet.append("activity", [[fmt(now), "failed", f.email, f.company, f"follow-up {f.number}: {str(e)[:250]}"]])
+        log.append(f"follow-up failed to {f.email}: {e}")
+        return True
+    sheet.append("sent_log", [[f.email, fmt(now), subject, "sender (follow-up)"]])
+    mailer.file_in_sent(msg, host=cfg.imap_host, user=cfg.sender_email, password=cfg.sender_password)
+    log.append(f"follow-up {f.number} sent to {f.email}" + ("" if parent else " (not threaded)"))
+    return True
+
+
 def run() -> int:
     cfg = load_config()
     sheet = Sheet(cfg.sheet_id, cfg.service_account_info)
@@ -184,7 +224,8 @@ def run() -> int:
         log.append(f"error: {e}")
         traceback.print_exc()
         status = 1
-    summary = f"{fmt(now)} IST: " + ("; ".join(log) or "nothing to do")
+    version = (os.environ.get("RENDER_GIT_COMMIT") or "")[:7]
+    summary = f"{fmt(now)} IST{' [' + version + ']' if version else ''}: " + ("; ".join(log) or "nothing to do")
     print(summary)
     try:
         sheet.set_setting(data["settings"], "last_run", summary[:400])

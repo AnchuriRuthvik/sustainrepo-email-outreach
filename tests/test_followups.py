@@ -1,0 +1,79 @@
+from datetime import datetime, timedelta
+
+from outreach import mailer, rules
+
+ME = "ruthvikanchuri@sustainrepo.com"
+HDR = [["h"] * 16]
+
+
+def bulk_row(email, name="Ruthvik Anchuri", sent="sent (2026-12-17 11:00)", replied=""):
+    r = [""] * 16
+    r[0], r[1], r[2], r[9], r[10], r[12], r[13], r[14], r[15] = "Co", name, email, "Subj", "Hi R,\n\n* a\n* b", sent, replied, "valid", "Yes"
+    return r
+
+
+def settings(**kv):
+    rows = [["k", "v"], ["followup_enabled", "yes"]] + [[k, v] for k, v in kv.items()]
+    return rules.Settings.from_rows(rows)
+
+
+def ctx():
+    return rules.Context()
+
+
+def test_gap_parsing():
+    assert rules.parse_gap("5m") == timedelta(minutes=5)
+    assert rules.parse_gap("4d") == timedelta(days=4)
+    assert rules.parse_gap("36h") == timedelta(hours=36)
+    assert rules.parse_gap("3") == timedelta(days=3)
+    assert rules.parse_gap("soon") is None
+
+
+def test_due_only_after_gap_and_only_listed_addresses():
+    s = settings(followup_after="5m", followup_only="a@x.com")
+    bulk = HDR + [bulk_row("a@x.com"), bulk_row("b@y.com")]
+    assert rules.due_followups(HDR, HDR, bulk, HDR, ctx(), s, datetime(2026, 12, 17, 11, 4)) == []
+    due = rules.due_followups(HDR, HDR, bulk, HDR, ctx(), s, datetime(2026, 12, 17, 11, 6))
+    assert [f.email for f in due] == ["a@x.com"] and due[0].number == 1
+
+
+def test_replied_blocked_and_max_reached_get_nothing():
+    s = settings(followup_after="5m", followup_max="2")
+    now = datetime(2026, 12, 17, 12, 0)
+    bulk = HDR + [bulk_row("r@x.com", replied="Yes"), bulk_row("d@blocked.com"), bulk_row("m@z.com")]
+    c = ctx(); c.blocked_domains.add("blocked.com")
+    act = [["h"], ["2026-12-17 11:10", "follow-up", "m@z.com"], ["2026-12-17 11:20", "follow-up", "m@z.com"]]
+    assert rules.due_followups(HDR, HDR, bulk, act, c, s, now) == []
+
+
+def test_second_followup_waits_from_the_first_followup():
+    s = settings(followup_after="5m")
+    bulk = HDR + [bulk_row("a@x.com")]
+    act = [["h"], ["2026-12-17 11:10", "follow-up", "a@x.com"]]
+    assert rules.due_followups(HDR, HDR, bulk, act, ctx(), s, datetime(2026, 12, 17, 11, 13)) == []
+    due = rules.due_followups(HDR, HDR, bulk, act, ctx(), s, datetime(2026, 12, 17, 11, 16))
+    assert due[0].number == 2
+
+
+def test_disabled_by_default():
+    s = rules.Settings.from_rows([["k", "v"]])
+    assert rules.due_followups(HDR, HDR, HDR + [bulk_row("a@x.com")], HDR, ctx(), s, datetime(2030, 1, 1)) == []
+
+
+def test_followup_message_is_threaded_and_quotes_original():
+    f = rules.FollowUp("bulk", 2, "a@x.com", "Ruthvik Anchuri", "Co", "Subj", "Hi R,\n\n* a\n* b",
+                       datetime(2026, 12, 17, 11, 0), 1)
+    m = mailer.build_message(sender_email=ME, sender_name="Ruthvik Anchuri", to_email=f.email, subject="Re: Subj",
+                             body=rules.followup_body(f), in_reply_to="<abc@sustainrepo.com>",
+                             quote=("17 Dec 2026, 11:00", f.body))
+    assert m["In-Reply-To"] == "<abc@sustainrepo.com>" and m["Subject"] == "Re: Subj"
+    plain = m.get_body(("plain",)).get_content()
+    assert plain.startswith("Hi Ruthvik,") and "> \u2022 a" in plain and "wrote:" in plain
+    html = m.get_body(("html",)).get_content()
+    assert "<blockquote" in html and html.count("<li") == 2
+
+
+def test_followups_count_towards_cap():
+    c = ctx()
+    rules.add_followups_to_ctx(c, [["h"], ["2026-12-17 11:10", "follow-up", "a@x.com"]], datetime(2026, 12, 17).date())
+    assert c.sent_today == 1 and c.last_send_today == datetime(2026, 12, 17, 11, 10)

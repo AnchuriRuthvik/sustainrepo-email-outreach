@@ -63,12 +63,18 @@ def plain_with_bullets(text: str) -> str:
     return "\n".join(out)
 
 
-def build_message(*, sender_email: str, sender_name: str, to_email: str, subject: str, body: str) -> EmailMessage:
+def build_message(*, sender_email: str, sender_name: str, to_email: str, subject: str, body: str,
+                  in_reply_to: str | None = None, quote: tuple[str, str] | None = None) -> EmailMessage:
+    """quote = (when, original body): a follow-up shows the earlier email underneath, like a normal reply."""
     body = body.strip()
     # Drop a sign-off if a draft already carries one, so the signature never doubles.
     body = re.sub(r"\n\s*(thanks\s*(&|and)\s*regards|best\s+regards|regards),?\s*\n.*$", "", body,
                   flags=re.I | re.S).strip()
     plain = f"{plain_with_bullets(body)}\n\n{SIGNATURE}\n\n{OPT_OUT}"
+    if quote:
+        q_when, q_body = quote
+        q_plain = plain_with_bullets(q_body.strip())
+        plain += f"\n\nOn {q_when}, {sender_name} <{sender_email}> wrote:\n" + "\n".join("> " + l for l in q_plain.split("\n"))
 
     def to_html(text: str) -> str:
         return html.escape(text).replace("\n", "<br>\n")
@@ -92,7 +98,11 @@ def build_message(*, sender_email: str, sender_name: str, to_email: str, subject
         f"<div>{body_html(body)}</div>"
         f"<div style=\"margin-top:20px\">{sig_html}</div>"
         f"<div style=\"margin-top:24px;font-size:12px;color:#6b7280\">{to_html(OPT_OUT)}</div>"
-        "</body></html>"
+        + (f"<div style=\"margin-top:20px;color:#6b7280\">On {html.escape(quote[0])}, {html.escape(sender_name)} "
+           f"&lt;{html.escape(sender_email)}&gt; wrote:</div>"
+           f"<blockquote style=\"margin:6px 0 0 0;padding-left:12px;border-left:3px solid #d1d5db;color:#4b5563\">"
+           f"{body_html(quote[1].strip())}</blockquote>" if quote else "")
+        + "</body></html>"
     )
 
     msg = EmailMessage()
@@ -102,6 +112,9 @@ def build_message(*, sender_email: str, sender_name: str, to_email: str, subject
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain=sender_email.split("@")[-1])
     msg["List-Unsubscribe"] = f"<mailto:{sender_email}?subject=unsubscribe>"
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+        msg["References"] = in_reply_to
     msg.set_content(plain)
     msg.add_alternative(html_body, subtype="html")
     return msg
@@ -138,3 +151,29 @@ def file_in_sent(msg: EmailMessage, *, host: str, user: str, password: str) -> N
             imap.logout()
     except Exception as e:  # noqa: BLE001 - never fail a send over the copy
         print(f"note: could not file a copy in Sent: {e}")
+
+
+def find_sent_message_id(*, host: str, user: str, password: str, to_email: str, subject: str) -> str | None:
+    """Message-ID of the latest email in the Sent folder to this address with this subject (for threading)."""
+    want = re.sub(r"\s+", " ", subject).strip().lower()
+    try:
+        with imaplib.IMAP4_SSL(host, 993, timeout=20) as imap:
+            imap.login(user, password)
+            imap.select(f'"{find_sent_folder(imap)}"', readonly=True)
+            status, data = imap.search(None, "TO", f'"{to_email}"')
+            ids = (data[0].split() if status == "OK" and data and data[0] else [])[-20:]
+            for num in reversed(ids):
+                st, parts = imap.fetch(num, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT)])")
+                if st != "OK" or not parts or not isinstance(parts[0], tuple):
+                    continue
+                from email import message_from_bytes
+                from email.header import decode_header, make_header
+                h = message_from_bytes(parts[0][1])
+                subj = re.sub(r"\s+", " ", str(make_header(decode_header(h.get("Subject", ""))))).strip().lower()
+                if subj == want and h.get("Message-ID"):
+                    imap.logout()
+                    return h["Message-ID"].strip()
+            imap.logout()
+    except Exception as e:  # noqa: BLE001 - a follow-up still goes out, just not threaded
+        print(f"note: could not find the original in Sent: {e}")
+    return None

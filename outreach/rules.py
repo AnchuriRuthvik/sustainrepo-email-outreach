@@ -140,6 +140,10 @@ class Settings:
     window_end_hour: int = 17
     send_on_weekends: bool = False
     dry_run: bool = True
+    followup_enabled: bool = False
+    followup_after: timedelta = timedelta(days=4)
+    followup_max: int = 2
+    followup_only: set = field(default_factory=set)
 
     @classmethod
     def from_rows(cls, rows: list[list]) -> "Settings":
@@ -162,7 +166,20 @@ class Settings:
         s.send_on_weekends = is_yes(kv.get("send_on_weekends", "no"))
         # Anything other than an explicit "no" keeps test mode on.
         s.dry_run = kv.get("dry_run", "yes").strip().lower() not in {"no", "n", "false", "0"}
+        s.followup_enabled = is_yes(kv.get("followup_enabled", "no"))
+        s.followup_after = parse_gap(kv.get("followup_after", "")) or timedelta(days=4)
+        s.followup_max = max(0, num("followup_max", 2, int))
+        s.followup_only = {norm_email(x) for x in re.split(r"[,;\s]+", kv.get("followup_only", "")) if "@" in x}
         return s
+
+
+def parse_gap(value: str) -> timedelta | None:
+    """'4d', '36h', '5m' (or a plain number of days) -> timedelta."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([dhm]?)\w*\s*", value or "", re.I)
+    if not m:
+        return None
+    n, unit = float(m.group(1)), (m.group(2) or "d").lower()
+    return {"d": timedelta(days=n), "h": timedelta(hours=n), "m": timedelta(minutes=n)}[unit]
 
 
 # ── building the context and the candidate list from sheet values ────────────
@@ -325,3 +342,102 @@ def should_send_now(now: datetime, s: Settings, ctx: Context, run_every_minutes:
     if rng.random() < p:
         return True, f"send (chance {p:.0%})"
     return False, f"waiting for a random slot (chance {p:.0%})"
+
+
+# ── follow-ups ───────────────────────────────────────────────────────────────
+
+SENT_AT_RE = re.compile(r"^\s*sent\b", re.I)
+FOLLOWUP_RE = re.compile(r"follow-up (\d+)", re.I)
+
+
+@dataclass
+class FollowUp:
+    source: str
+    row: int
+    email: str
+    name: str
+    company: str
+    subject: str           # the original subject (without "Re:")
+    body: str              # the original body
+    first_sent: datetime
+    number: int            # 1 for the first follow-up, 2 for the second
+
+
+def followup_history(activity: list[list]) -> dict[str, list[datetime]]:
+    out: dict[str, list[datetime]] = {}
+    for r in activity[1:]:
+        if cell(r, 1).lower() == "follow-up":
+            when = parse_when(cell(r, 0))
+            if when:
+                out.setdefault(norm_email(cell(r, 2)), []).append(when)
+    return out
+
+
+def add_followups_to_ctx(ctx: Context, activity: list[list], today: date) -> None:
+    """Follow-ups count towards the daily cap and the gap between sends."""
+    for email, times in followup_history(activity).items():
+        for t in times:
+            if t.date() == today:
+                ctx.sent_today += 1
+                if ctx.last_send_today is None or t > ctx.last_send_today:
+                    ctx.last_send_today = t
+                    ctx.last_send_was_catchall = False
+
+
+def due_followups(contacts: list[list], companies: list[list], bulk: list[list], activity: list[list],
+                  ctx: Context, s: Settings, now: datetime) -> list[FollowUp]:
+    if not s.followup_enabled or s.followup_max <= 0:
+        return []
+    drafts = {cell(r, 0): (cell(r, 7), cell(r, 8)) for r in companies[1:] if cell(r, 0)}
+    history = followup_history(activity)
+    rows = []
+    for i, r in enumerate(contacts[1:], start=2):     # H email, K sent, L replied, B rank, E name, C company
+        subj, body = (cell(r, 13), cell(r, 14)) if cell(r, 13) else drafts.get(cell(r, 1), ("", ""))
+        rows.append(("contacts", i, cell(r, 7), cell(r, 10), cell(r, 11), cell(r, 4), cell(r, 2), subj, body))
+    for i, r in enumerate(bulk[1:], start=2):         # C email, M sent, N replied, B name, A company, J/K draft
+        rows.append(("bulk", i, cell(r, 2), cell(r, 12), cell(r, 13), cell(r, 1), cell(r, 0), cell(r, 9), cell(r, 10)))
+    out = []
+    for src, row, email, sent, replied, name, company, subj, body in rows:
+        e = norm_email(email)
+        if not e or not SENT_AT_RE.match(sent) or replied or not subj or not body:
+            continue
+        if s.followup_only and e not in s.followup_only:
+            continue
+        if e in ctx.blocked_emails or domain_of(e) in ctx.blocked_domains or company_key(e) in ctx.replied_companies:
+            continue
+        first = parse_when(sent)
+        if not first:
+            continue
+        done = sorted(history.get(e, []))
+        if len(done) >= s.followup_max:
+            continue
+        last_touch = max([first] + done)
+        if now - last_touch < s.followup_after:
+            continue
+        out.append(FollowUp(src, row, e, name, company, subj, body, first, len(done) + 1))
+    out.sort(key=lambda f: f.first_sent)
+    return out
+
+
+def followup_body(f: FollowUp) -> str:
+    hi = f"Hi {first_name(f.name)},"
+    if f.number == 1:
+        return (f"{hi}\n\nJust following up on my note below. Is this something your team is looking at this year?"
+                "\n\nIf someone else handles it, I'd be grateful if you could point me to them.")
+    return (f"{hi}\n\nI won't keep filling your inbox, so this is my last note on this. "
+            "If ESG data requests or BRSR reporting become a priority, just reply and I'll send over a short overview.")
+
+
+def window_ok(now: datetime, s: Settings, ctx: Context, run_every_minutes: int = 10) -> tuple[bool, str]:
+    """The fixed checks (no random slot): weekday, hours, cap, gap since the last send."""
+    if not s.send_on_weekends and now.weekday() >= 5:
+        return False, "weekend"
+    start = now.replace(hour=s.window_start_hour, minute=0, second=0, microsecond=0)
+    end = now.replace(hour=s.window_end_hour, minute=0, second=0, microsecond=0)
+    if not (start <= now < end):
+        return False, "outside sending hours"
+    if s.daily_cap - ctx.sent_today <= 0:
+        return False, f"daily cap reached ({ctx.sent_today}/{s.daily_cap})"
+    if ctx.last_send_today and now - ctx.last_send_today < timedelta(minutes=max(6, run_every_minutes - 2)):
+        return False, "sent very recently"
+    return True, "ok"
