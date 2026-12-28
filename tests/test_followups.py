@@ -38,7 +38,7 @@ def test_due_only_after_gap_and_only_listed_addresses():
 
 
 def test_replied_blocked_and_max_reached_get_nothing():
-    s = settings(followup_after="5m", followup_max="2")
+    s = settings(followup_after="5m", followup_max="2", followup_from="2026-12-01")
     now = datetime(2026, 12, 17, 12, 0)
     bulk = HDR + [bulk_row("r@x.com", replied="Yes"), bulk_row("d@blocked.com"), bulk_row("m@z.com")]
     c = ctx(); c.blocked_domains.add("blocked.com")
@@ -47,7 +47,7 @@ def test_replied_blocked_and_max_reached_get_nothing():
 
 
 def test_second_followup_waits_from_the_first_followup():
-    s = settings(followup_after="5m")
+    s = settings(followup_after="5m", followup_from="2026-12-01")
     bulk = HDR + [bulk_row("a@x.com")]
     act = [["h"], ["2026-12-17 11:10", "follow-up", "a@x.com"]]
     assert rules.due_followups(HDR, HDR, bulk, act, ctx(), s, datetime(2026, 12, 17, 11, 13)) == []
@@ -77,3 +77,19 @@ def test_followups_count_towards_cap():
     c = ctx()
     rules.add_followups_to_ctx(c, [["h"], ["2026-12-17 11:10", "follow-up", "a@x.com"]], datetime(2026, 12, 17).date())
     assert c.sent_today == 1 and c.last_send_today == datetime(2026, 12, 17, 11, 10)
+
+
+def test_start_date_protects_people_emailed_before_it():
+    now = datetime(2026, 12, 30, 12, 0)
+    bulk = HDR + [bulk_row("old@x.com", sent="sent (2026-12-17 11:00)"), bulk_row("new@y.com", sent="sent (2026-12-24 11:00)")]
+    due = rules.due_followups(HDR, HDR, bulk, HDR, ctx(), settings(followup_after="4d", followup_from="2026-12-20"), now)
+    assert [f.email for f in due] == ["new@y.com"]
+    assert rules.due_followups(HDR, HDR, bulk, HDR, ctx(), settings(followup_after="4d"), now) == []
+
+
+def test_text_from_settings_is_used_and_filled_in():
+    s = settings(followup_text_1="Hi {first},\n\nAny thoughts for {company}?")
+    f = rules.FollowUp("bulk", 2, "a@x.com", "Mohit Sehgal", "Omco", "S", "B", datetime(2026, 12, 17), 1)
+    assert rules.followup_body(f, s.followup_texts) == "Hi Mohit,\n\nAny thoughts for Omco?"
+    f.number = 2
+    assert "last note" in rules.followup_body(f, s.followup_texts)

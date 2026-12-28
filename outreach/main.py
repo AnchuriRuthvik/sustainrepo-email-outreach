@@ -21,6 +21,7 @@ from .config import load_config
 from .sheet import Sheet
 
 INBOX_EVERY = timedelta(minutes=55)
+SENDER_VERSION = 3      # shown in last_run; the dashboard uses it to tell which features are live
 
 
 def now_ist(tz: str) -> datetime:
@@ -189,7 +190,7 @@ def send_followup(sheet: Sheet, cfg, data: dict, settings: rules.Settings, ctx, 
     parent = mailer.find_sent_message_id(host=cfg.imap_host, user=cfg.sender_email, password=cfg.sender_password,
                                          to_email=f.email, subject=f.subject)
     msg = mailer.build_message(sender_email=cfg.sender_email, sender_name=cfg.sender_name, to_email=f.email,
-                               subject=subject, body=rules.followup_body(f), in_reply_to=parent,
+                               subject=subject, body=rules.followup_body(f, settings.followup_texts), in_reply_to=parent,
                                quote=(f.first_sent.strftime("%d %b %Y, %H:%M"), f.body))
     # Log first, so a crash after sending can never cause a second follow-up.
     sheet.append("activity", [[fmt(now), "follow-up", f.email, f.company, label + ("" if parent else " [not threaded]")]])
@@ -225,7 +226,7 @@ def run() -> int:
         traceback.print_exc()
         status = 1
     version = (os.environ.get("RENDER_GIT_COMMIT") or "")[:7]
-    summary = f"{fmt(now)} IST{' [' + version + ']' if version else ''}: " + ("; ".join(log) or "nothing to do")
+    summary = f"{fmt(now)} IST [sender v{SENDER_VERSION}{' ' + version if version else ''}]: " + ("; ".join(log) or "nothing to do")
     print(summary)
     try:
         sheet.set_setting(data["settings"], "last_run", summary[:400])

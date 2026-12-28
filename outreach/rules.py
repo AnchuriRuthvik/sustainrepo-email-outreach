@@ -144,6 +144,8 @@ class Settings:
     followup_after: timedelta = timedelta(days=4)
     followup_max: int = 2
     followup_only: set = field(default_factory=set)
+    followup_from: date | None = None      # only people first emailed on or after this day
+    followup_texts: dict = field(default_factory=dict)
 
     @classmethod
     def from_rows(cls, rows: list[list]) -> "Settings":
@@ -170,6 +172,9 @@ class Settings:
         s.followup_after = parse_gap(kv.get("followup_after", "")) or timedelta(days=4)
         s.followup_max = max(0, num("followup_max", 2, int))
         s.followup_only = {norm_email(x) for x in re.split(r"[,;\s]+", kv.get("followup_only", "")) if "@" in x}
+        start = parse_when(kv.get("followup_from", ""))
+        s.followup_from = start.date() if start else None
+        s.followup_texts = {n: kv[k] for n in range(1, 6) if kv.get(k := f"followup_text_{n}", "").strip()}
         return s
 
 
@@ -388,6 +393,8 @@ def due_followups(contacts: list[list], companies: list[list], bulk: list[list],
                   ctx: Context, s: Settings, now: datetime) -> list[FollowUp]:
     if not s.followup_enabled or s.followup_max <= 0:
         return []
+    if not s.followup_only and not s.followup_from:
+        return []      # no start date: never follow up the whole back catalogue by accident
     drafts = {cell(r, 0): (cell(r, 7), cell(r, 8)) for r in companies[1:] if cell(r, 0)}
     history = followup_history(activity)
     rows = []
@@ -406,7 +413,7 @@ def due_followups(contacts: list[list], companies: list[list], bulk: list[list],
         if e in ctx.blocked_emails or domain_of(e) in ctx.blocked_domains or company_key(e) in ctx.replied_companies:
             continue
         first = parse_when(sent)
-        if not first:
+        if not first or (s.followup_from and not s.followup_only and first.date() < s.followup_from):
             continue
         done = sorted(history.get(e, []))
         if len(done) >= s.followup_max:
@@ -419,7 +426,11 @@ def due_followups(contacts: list[list], companies: list[list], bulk: list[list],
     return out
 
 
-def followup_body(f: FollowUp) -> str:
+def followup_body(f: FollowUp, texts: dict | None = None) -> str:
+    """The text from Settings (followup_text_1, ...) if filled, else the built-in one."""
+    custom = (texts or {}).get(f.number)
+    if custom:
+        return custom.replace("{first}", first_name(f.name)).replace("{company}", f.company or "your company")
     hi = f"Hi {first_name(f.name)},"
     if f.number == 1:
         return (f"{hi}\n\nJust following up on my note below. Is this something your team is looking at this year?"
