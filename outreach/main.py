@@ -21,7 +21,7 @@ from .config import load_config
 from .sheet import Sheet
 
 INBOX_EVERY = timedelta(minutes=55)
-SENDER_VERSION = 4      # shown in last_run; the dashboard uses it to tell which features are live
+SENDER_VERSION = 5      # shown in last_run; the dashboard uses it to tell which features are live
 
 
 def now_ist(tz: str) -> datetime:
@@ -131,7 +131,8 @@ def send_one(sheet: Sheet, cfg, data: dict, settings: rules.Settings, now: datet
     if not go:
         log.append(f"no send: {why}")
         return
-    leads = rules.contact_leads(data["contacts"], data["companies"]) + rules.bulk_leads(data["bulk"])
+    auto = settings.auto_approve
+    leads = rules.contact_leads(data["contacts"], data["companies"], auto) + rules.bulk_leads(data["bulk"], auto)
     lead = rules.pick_next(leads, ctx, settings, now.date())
     if not lead:
         log.append(f"no send: nothing approved and eligible ({len(leads)} approved rows checked)")

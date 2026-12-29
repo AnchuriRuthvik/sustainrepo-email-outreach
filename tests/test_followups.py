@@ -113,3 +113,30 @@ def test_second_followup_has_its_own_wait_audience_and_switch():
     assert run(27, followup_max="1") == []
     assert run(27, followup_2_for="listed") == []
     assert [f.segment for f in run(27, followup_2_for="supplier")] == ["supplier"]
+
+
+def test_first_followup_can_be_off_and_companies_can_be_stopped():
+    now = datetime(2026, 12, 27, 12, 0)
+    bulk = HDR + [bulk_row("a@x.com")]
+    base = dict(followup_from="2026-12-01", followup_after="2d", followup_after_2="6d")
+    run = lambda act=HDR, **kv: [f.number for f in rules.due_followups(HDR, HDR, bulk, act, ctx(), settings(**{**base, **kv}), now)]
+    assert run() == [1]
+    assert run(followup_1_for="off") == [2]
+    assert run(followup_1_for="off", followup_2_for="off") == []
+    done2 = [["h"], ["2026-12-19 11:00", "follow-up", "a@x.com", "Co", "Re: S (follow-up 2, bulk row 2)"]]
+    assert run(done2) == []
+    assert run(followup_stop="x.com") == [] and run(followup_stop="a@x.com, y.com") == [] and run(followup_stop="y.com") == [1]
+
+
+def test_auto_approve_skips_held_and_old_style_drafts():
+    def row(email, body, approved):
+        r = bulk_row(email, sent=""); r[10], r[15] = body, approved
+        return r
+    bulk = HDR + [row("new@a.com", "Hi A,\n\nShort?", ""), row("old@b.com", "Hi B,\n\nHelp:\n* x", ""),
+                  row("held@c.com", "Hi C,\n\nShort?", "Hold"), row("yes@d.com", "Hi D,\n* x", "Yes")]
+    assert [l.email for l in rules.bulk_leads(bulk)] == ["yes@d.com"]
+    assert [l.email for l in rules.bulk_leads(bulk, True)] == ["new@a.com", "yes@d.com"]
+    con = HDR + [[""] * 16]
+    con[1][1], con[1][7], con[1][8], con[1][13], con[1][14] = "7", "z@z.com", "valid", "S", "Hi Z,\n\nShort?"
+    com = [["h"] * 10, ["7"] + [""] * 9]
+    assert rules.contact_leads(con, com) == [] and len(rules.contact_leads(con, com, True)) == 1

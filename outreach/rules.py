@@ -147,7 +147,9 @@ class Settings:
     followup_from: date | None = None      # only people first emailed on or after this day
     followup_texts: dict = field(default_factory=dict)      # {(number, segment): text}
     followup_after_2: timedelta | None = None               # wait before follow-up 2 (default: same as the first)
-    followup_2_for: str = "all"                             # all | listed | supplier
+    followup_for: dict = field(default_factory=lambda: {1: "all", 2: "all"})      # n -> all | listed | supplier | off
+    followup_stop: set = field(default_factory=set)         # domains or addresses that get no follow-ups
+    auto_approve: bool = False                              # new-style drafts send without a review
 
     @classmethod
     def from_rows(cls, rows: list[list]) -> "Settings":
@@ -181,8 +183,13 @@ class Settings:
                 if kv.get(key, "").strip():
                     s.followup_texts[(n, seg)] = kv[key]
         s.followup_after_2 = parse_gap(kv.get("followup_after_2", ""))
-        who = kv.get("followup_2_for", "").strip().lower()
-        s.followup_2_for = who if who in {"listed", "supplier"} else "all"
+        for n in (1, 2):
+            who = kv.get(f"followup_{n}_for", "").strip().lower()
+            s.followup_for[n] = who if who in {"listed", "supplier", "off"} else "all"
+        if s.followup_max < 2:
+            s.followup_for[2] = "off"
+        s.followup_stop = {x.lower().lstrip("@") for x in re.split(r"[,;\s]+", kv.get("followup_stop", "")) if x}
+        s.auto_approve = is_yes(kv.get("auto_approve", "no"))
         return s
 
 
@@ -243,8 +250,15 @@ def build_context(contacts: list[list], bulk: list[list], do_not_email: list[lis
     return ctx
 
 
-def contact_leads(contacts: list[list], companies: list[list]) -> list[Lead]:
-    approved = {cell(r, 0): is_yes(cell(r, 9)) for r in companies[1:] if cell(r, 0)}
+def may_send(approval: str, body: str, auto: bool) -> bool:
+    """Approved by hand, or auto-approved: never a held draft, and never an old-style one (those have "* " bullets)."""
+    if is_yes(approval):
+        return True
+    return auto and not approval.strip() and not re.search(r"^\* ", body, re.M)
+
+
+def contact_leads(contacts: list[list], companies: list[list], auto: bool = False) -> list[Lead]:
+    approval = {cell(r, 0): cell(r, 9) for r in companies[1:] if cell(r, 0)}
     leads = []
     for i, r in enumerate(contacts[1:], start=2):
         email = cell(r, 7)
@@ -256,14 +270,14 @@ def contact_leads(contacts: list[list], companies: list[list]) -> list[Lead]:
         subject, body = cell(r, 13), cell(r, 14)
         if not subject or not body or "{first}" in body:
             continue
-        if not approved.get(cell(r, 1), False):
+        if cell(r, 1) not in approval or not may_send(approval[cell(r, 1)], body, auto):
             continue
         leads.append(Lead("contacts", i, email, cell(r, 4), cell(r, 2), cell(r, 6).upper(),
                           status, subject, body))
     return leads
 
 
-def bulk_leads(bulk: list[list]) -> list[Lead]:
+def bulk_leads(bulk: list[list], auto: bool = False) -> list[Lead]:
     leads = []
     for i, r in enumerate(bulk[1:], start=2):
         email = cell(r, 2)
@@ -281,7 +295,7 @@ def bulk_leads(bulk: list[list]) -> list[Lead]:
         subject, body = cell(r, 9), cell(r, 10)
         if not subject or not body or "{first}" in body:
             continue
-        if not is_yes(cell(r, 15)):
+        if not may_send(cell(r, 15), body, auto):
             continue
         leads.append(Lead("bulk", i, email, cell(r, 1), cell(r, 0), "", status, subject, body))
     return leads
@@ -377,20 +391,23 @@ class FollowUp:
     segment: str = "listed"        # "listed" (BRSR) or "supplier"
 
 
-def followup_history(activity: list[list]) -> dict[str, list[datetime]]:
-    out: dict[str, list[datetime]] = {}
+def followup_history(activity: list[list]) -> dict[str, list[tuple[datetime, int]]]:
+    """email -> [(when, which follow-up)], from the Activity tab."""
+    out: dict[str, list[tuple[datetime, int]]] = {}
     for r in activity[1:]:
         if cell(r, 1).lower() == "follow-up":
             when = parse_when(cell(r, 0))
             if when:
-                out.setdefault(norm_email(cell(r, 2)), []).append(when)
+                sent = out.setdefault(norm_email(cell(r, 2)), [])
+                m = re.search(r"\(follow-up (\d+),", cell(r, 4))
+                sent.append((when, int(m.group(1)) if m else len(sent) + 1))
     return out
 
 
 def add_followups_to_ctx(ctx: Context, activity: list[list], today: date) -> None:
     """Follow-ups count towards the daily cap and the gap between sends."""
     for email, times in followup_history(activity).items():
-        for t in times:
+        for t, _ in times:
             if t.date() == today:
                 ctx.sent_today += 1
                 if ctx.last_send_today is None or t > ctx.last_send_today:
@@ -425,14 +442,15 @@ def due_followups(contacts: list[list], companies: list[list], bulk: list[list],
         first = parse_when(sent)
         if not first or (s.followup_from and not s.followup_only and first.date() < s.followup_from):
             continue
-        done = sorted(history.get(e, []))
-        if len(done) >= s.followup_max:
+        if e in s.followup_stop or domain_of(e) in s.followup_stop:
             continue
-        number = len(done) + 1
-        if number >= 2 and s.followup_2_for not in ("all", segment):
+        done = sorted(history.get(e, []))
+        last_n = max((n for _, n in done), default=0)
+        number = next((n for n in (1, 2) if n > last_n and s.followup_for[n] in ("all", segment)), None)
+        if number is None:
             continue
         gap = s.followup_after if number == 1 else (s.followup_after_2 or s.followup_after)
-        if now - max([first] + done) < gap:
+        if now - max([first] + [t for t, _ in done]) < gap:
             continue
         out.append(FollowUp(src, row, e, name, company, subj, body, first, number, segment))
     out.sort(key=lambda f: f.first_sent)
