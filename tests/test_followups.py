@@ -87,9 +87,29 @@ def test_start_date_protects_people_emailed_before_it():
     assert rules.due_followups(HDR, HDR, bulk, HDR, ctx(), settings(followup_after="4d"), now) == []
 
 
-def test_text_from_settings_is_used_and_filled_in():
-    s = settings(followup_text_1="Hi {first},\n\nAny thoughts for {company}?")
-    f = rules.FollowUp("bulk", 2, "a@x.com", "Mohit Sehgal", "Omco", "S", "B", datetime(2026, 12, 17), 1)
-    assert rules.followup_body(f, s.followup_texts) == "Hi Mohit,\n\nAny thoughts for Omco?"
-    f.number = 2
-    assert "last note" in rules.followup_body(f, s.followup_texts)
+def fu(number=1, segment="supplier", body="Hi,\n\nCBAM and PCF"):
+    return rules.FollowUp("bulk", 2, "a@x.com", "Mohit Sehgal", "Omco Enterprises Private Limited", "S", body,
+                          datetime(2026, 12, 17), number, segment)
+
+
+def test_texts_per_segment_and_placeholders():
+    s = settings(followup_text_1="L {first}", followup_text_1_supplier="S {first} {company} {topic}")
+    assert rules.followup_body(fu(segment="listed"), s.followup_texts) == "L Mohit"
+    assert rules.followup_body(fu(), s.followup_texts) == "S Mohit Omco Enterprises CBAM"
+    assert "PCF-ready" in rules.followup_body(fu(body="product carbon footprints then CBAM"))
+    assert "GHG-ready" in rules.followup_body(fu(body="emissions data"))
+    for n in (1, 2):
+        for seg in ("listed", "supplier"):
+            assert "{" not in rules.followup_body(fu(n, seg))
+
+
+def test_second_followup_has_its_own_wait_audience_and_switch():
+    bulk = HDR + [bulk_row("a@x.com")]
+    act = [["h"], ["2026-12-20 11:00", "follow-up", "a@x.com"]]
+    base = dict(followup_from="2026-12-01", followup_after="2d", followup_after_2="6d")
+    run = lambda day, **kv: rules.due_followups(HDR, HDR, bulk, act, ctx(), settings(**{**base, **kv}), datetime(2026, 12, day, 12, 0))
+    assert run(24) == []
+    assert [f.number for f in run(27)] == [2]
+    assert run(27, followup_max="1") == []
+    assert run(27, followup_2_for="listed") == []
+    assert [f.segment for f in run(27, followup_2_for="supplier")] == ["supplier"]

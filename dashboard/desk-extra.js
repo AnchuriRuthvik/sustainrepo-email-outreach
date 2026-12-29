@@ -1,20 +1,34 @@
 /* Outreach Desk: follow-up controls and the Suggestions tab. Uses the helpers in index.html. */
-const FU_SENDER_VERSION = 3;                 // first sender version with these follow-up settings
+const FU_SENDER_VERSION = 4;                 // first sender version with these follow-up settings
 const FU_KEYS = {
   followup_enabled: "yes = send follow-ups to people who have not replied; no = off",
-  followup_after: "Wait before each follow-up: 4d = 4 days, 36h = 36 hours, 5m = 5 minutes",
-  followup_max: "Most follow-ups per person",
+  followup_after: "Wait before follow-up 1: 4d = 4 days, 36h = 36 hours, 5m = 5 minutes",
+  followup_after_2: "Wait between follow-up 1 and follow-up 2",
+  followup_max: "Follow-ups per person: 1 = follow-up 2 is off, 2 = both",
+  followup_2_for: "Who gets follow-up 2: all, listed or supplier",
   followup_only: "If filled, follow-ups go ONLY to these addresses (comma separated), for testing",
   followup_from: "Only follow up people whose first email went out on or after this date",
-  followup_text_1: "Text of follow-up 1. {first} and {company} are filled in",
-  followup_text_2: "Text of follow-up 2. {first} and {company} are filled in",
-  followup_text_3: "Text of follow-up 3. {first} and {company} are filled in",
+  followup_text_1: "Follow-up 1, listed companies. {first}, {company} and {topic} are filled in",
+  followup_text_1_supplier: "Follow-up 1, suppliers",
+  followup_text_2: "Follow-up 2, listed companies",
+  followup_text_2_supplier: "Follow-up 2, suppliers",
   suggestions_dismissed: "Filled by the dashboard: suggestions you dismissed"
 };
 const FU_DEFAULT = {
-  1: "Hi {first},\n\nJust following up on my note below. Is this something your team is looking at this year?\n\nIf someone else handles it, I'd be grateful if you could point me to them.",
-  2: "Hi {first},\n\nI won't keep filling your inbox, so this is my last note on this. If ESG data requests or BRSR reporting become a priority, just reply and I'll send over a short overview."
+  followup_text_1: "Hi {first},\n\nFollowing up on my note below. Would a quick review of {company}'s last BRSR help, flagging what an assurer may question? Happy to do it at no cost.",
+  followup_text_1_supplier: "Hi {first},\n\nFollowing up on my note below. Would a one-page guide to getting {topic}-ready help? Happy to send it.",
+  followup_text_2: "Hi {first},\n\nLast note from me. Should I close the loop, or is this worth a look next quarter?",
+  followup_text_2_supplier: "Hi {first},\n\nLast note from me. Should I close the loop, or is this worth a look next quarter?"
 };
+const FU2_READY = {
+  "Close the loop": "Last note from me. Should I close the loop, or is this worth a look next quarter?",
+  "Reply 1, 2 or 3": "Last note from me. Just reply with a number:\n\n1. Interested\n2. Later\n3. Not for us",
+  "Reply later": "No rush on this. Reply \"later\" and I'll check back next quarter.",
+  "Ask who handles it": "If someone else handles this at {company}, could you point me to them?",
+  "Client result": "One client cut reporting from 3 months to 10 days with SustainRepo. Would a short summary of how they did it help?",
+  "Say goodbye": "I'll assume the timing isn't right and won't follow up again. If that changes, just reply here."
+};
+const FU_FIELD = "font:inherit;width:100%;padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink)";
 let fuDirty = false, sugArmed = "", sugList = [];
 
 /* Save several settings; a setting that has no row yet gets one at the end of the tab. */
@@ -36,8 +50,8 @@ const senderVersion = s => { const m = /sender v(\d+)/.exec(s.last_run?.v || "")
 
 function sheetPeople() {
   return [
-    ...(D.contacts || []).slice(1).map(r => ({ company: c(r,2), name: c(r,4), email: low(c(r,7)), check: low(c(r,8)), sent: c(r,10), replied: c(r,11) })),
-    ...(D.bulk || []).slice(1).map(r => ({ company: c(r,0), name: c(r,1), email: low(c(r,2)), check: low(c(r,14)), sent: c(r,12), replied: c(r,13) }))
+    ...(D.contacts || []).slice(1).map(r => ({ seg: "listed", company: c(r,2), name: c(r,4), email: low(c(r,7)), check: low(c(r,8)), sent: c(r,10), replied: c(r,11) })),
+    ...(D.bulk || []).slice(1).map(r => ({ seg: /^listed/i.test(c(r,7)) ? "listed" : "supplier", company: c(r,0), name: c(r,1), email: low(c(r,2)), check: low(c(r,14)), sent: c(r,12), replied: c(r,13) }))
   ].filter(p => p.email);
 }
 const followRows = () => (D.activity || []).slice(1).filter(r => low(c(r,1)) === "follow-up");
@@ -53,59 +67,75 @@ function dueNow(cfg) {
     if (!/^\s*sent\b/i.test(p.sent) || p.replied || blk.emails.has(p.email) || blk.domains.has(domain(p.email)) || repliedDomains.has(domain(p.email))) return false;
     if (cfg.only.length ? !cfg.only.includes(p.email) : !(p.sent.match(/\d{4}-\d{2}-\d{2}/) || [""])[0] || p.sent.match(/\d{4}-\d{2}-\d{2}/)[0] < cfg.from) return false;
     const past = done[p.email] || [];
-    return past.length < cfg.max && Date.now() - Math.max(istMs(p.sent), ...past) >= gapMs(cfg.gap);
+    if (past.length >= cfg.max || (past.length && cfg.for2 !== "all" && cfg.for2 !== p.seg)) return false;
+    return Date.now() - Math.max(istMs(p.sent), ...past) >= gapMs(past.length ? cfg.gap2 : cfg.gap);
   }).length;
 }
 function readFuForm() {
+  const two = $("fuTwo").value;
   return {
-    gap: { n: parseFloat($("fuN").value), u: $("fuU").value }, max: parseInt($("fuMax").value, 10),
+    gap: { n: parseFloat($("fuN").value), u: $("fuU").value }, gap2: { n: parseFloat($("fuN2").value), u: $("fuU2").value },
+    max: two === "off" ? 1 : 2, for2: two === "off" ? "all" : two,
     test: $("fuWho").value === "test", from: $("fuFrom").value,
     only: $("fuWho").value === "test" ? $("fuOnly").value.toLowerCase().split(/[,;\s]+/).filter(e => e.includes("@")) : []
   };
 }
+const setHidden = (id, h) => { $(id).style.display = h ? "none" : ""; };
 function fuReach() {
   const f = readFuForm();
-  $("fuFromRow").hidden = f.test; $("fuOnlyRow").hidden = !f.test;
-  for (let n = 1; n <= 3; n++) $("fuTextRow" + n).hidden = !(n <= f.max);
+  setHidden("fuFromRow", f.test); setHidden("fuOnlyRow", !f.test);
+  setHidden("fuTwoBox", f.max < 2);
+  setHidden("row-followup_text_2", f.for2 === "supplier"); setHidden("row-followup_text_2_supplier", f.for2 === "listed");
   const n = dueNow(f);
   $("fuReach").textContent = f.test
     ? `Test: only ${f.only.length || "no"} address${f.only.length === 1 ? "" : "es"} can get follow-ups. ${n} due now.`
     : !f.from ? "Choose a start date. Without one, no follow-ups are sent."
     : `With these settings, ${n} ${n === 1 ? "person is" : "people are"} due a follow-up now. Follow-ups use the daily cap before new emails.`;
 }
+const fuWait = (id, label, g) => `<label class="f" for="fuN${id}">${label}<span style="display:flex;gap:8px"><input id="fuN${id}" type="number" min="1" step="1" value="${g.n}">
+  <select id="fuU${id}" aria-label="Unit" style="${FU_FIELD};width:auto">${[["d","days"],["h","hours"],["m","minutes"]].map(([v, t]) => `<option value="${v}"${g.u === v ? " selected" : ""}>${t}</option>`).join("")}</select></span></label>`;
+const fuText = (s, key, label) => `<label class="f" for="t-${key}" id="row-${key}">${label}<textarea id="t-${key}" style="min-height:120px">${esc(s[key]?.v || FU_DEFAULT[key])}</textarea></label>`;
 
 function renderFollowups(s) {
-  const box = $("followPanel"), on = YES.has(low(s.followup_enabled?.v || "no"));
-  const g = parseGap(s.followup_after?.v), only = s.followup_only?.v || "", max = Math.min(3, Math.max(1, parseInt(s.followup_max?.v || "2", 10) || 2));
+  const box = $("followPanel"), on = YES.has(low(s.followup_enabled?.v || "no")), only = s.followup_only?.v || "";
+  const g = parseGap(s.followup_after?.v), g2 = s.followup_after_2?.v ? parseGap(s.followup_after_2.v) : g;
+  const max = Math.min(2, Math.max(1, parseInt(s.followup_max?.v || "2", 10) || 2)), for2 = ["listed", "supplier"].includes(low(s.followup_2_for?.v || "")) ? low(s.followup_2_for.v) : "all";
   const live = senderVersion(s) >= FU_SENDER_VERSION;
   if (!fuDirty) {
     box.innerHTML = `
       <h2>Follow-ups</h2>
-      <div class="banner ${live ? "info" : "warn"}" id="fuLive"></div>
-      <div class="switch"><div class="lbl"><b>Automatic follow-ups</b><span id="fuSummary"></span></div>
+      <div class="banner" id="fuLive"></div>
+      <div class="switch"><div class="lbl"><b>All follow-ups</b><span id="fuSummary"></span></div>
         <button class="btn" id="fuToggle" type="button"></button></div>
       <div class="grid2">
-        <label class="f" for="fuMax">How many follow-ups<input id="fuMax" type="number" min="1" max="3" step="1" value="${max}"></label>
-        <label class="f" for="fuN">Wait before each one<span style="display:flex;gap:8px"><input id="fuN" type="number" min="1" step="1" value="${g.n}">
-          <select id="fuU" aria-label="Unit" style="font:inherit;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink)">
-            <option value="d">days</option><option value="h">hours</option><option value="m">minutes</option></select></span></label>
-        <label class="f" for="fuWho">Who gets them<select id="fuWho" style="font:inherit;padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink)">
+        <label class="f" for="fuWho">Who gets them<select id="fuWho" style="${FU_FIELD}">
           <option value="test">Test addresses only</option><option value="all">Real prospects</option></select></label>
         <label class="f" for="fuOnly" id="fuOnlyRow">Test addresses<input id="fuOnly" type="text" autocomplete="off" value="${esc(only)}"></label>
-        <label class="f" for="fuFrom" id="fuFromRow">First emailed on or after<input id="fuFrom" type="date" style="font:inherit;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink)" value="${esc((s.followup_from?.v || "").slice(0, 10))}"></label>
+        <label class="f" for="fuFrom" id="fuFromRow">First emailed on or after<input id="fuFrom" type="date" style="${FU_FIELD}" value="${esc((s.followup_from?.v || "").slice(0, 10))}"></label>
       </div>
-      ${[1,2,3].map(n => `<label class="f" for="fuText${n}" id="fuTextRow${n}">Follow-up ${n} text<textarea id="fuText${n}" style="min-height:130px">${esc(s["followup_text_" + n]?.v || FU_DEFAULT[n] || FU_DEFAULT[2])}</textarea></label>`).join("")}
-      <p class="note">{first} becomes the person's first name and {company} the company. Your signature and the first email are added underneath.</p>
+      <h2>Follow-up 1</h2>
+      <div class="grid2">${fuWait("", "Wait after the first email", g)}</div>
+      <div class="split">${fuText(s, "followup_text_1", "Text for listed companies")}${fuText(s, "followup_text_1_supplier", "Text for suppliers")}</div>
+      <h2>Follow-up 2</h2>
+      <div class="grid2"><label class="f" for="fuTwo">Send follow-up 2 to<select id="fuTwo" style="${FU_FIELD}">
+        <option value="off">Nobody (off)</option><option value="all">Everyone</option><option value="listed">Listed companies only</option><option value="supplier">Suppliers only</option></select></label></div>
+      <div id="fuTwoBox"><div style="display:grid;gap:12px">
+        <div class="grid2">${fuWait("2", "Wait after follow-up 1", g2)}
+          <label class="f" for="fuReady">Use a ready text<select id="fuReady" style="${FU_FIELD}"><option value="">Choose one to fill the boxes</option>${Object.keys(FU2_READY).map(k => `<option>${esc(k)}</option>`).join("")}</select></label></div>
+        <div class="split">${fuText(s, "followup_text_2", "Text for listed companies")}${fuText(s, "followup_text_2_supplier", "Text for suppliers")}</div>
+      </div></div>
+      <p class="note">{first} is the first name, {company} the company, {topic} is CBAM, PCF or GHG from the first email. Your signature and the first email are added underneath.</p>
       <p class="note" id="fuReach"></p>
       <div class="actions"><button class="btn primary" id="fuSave" type="button">Save follow-ups</button></div>`;
-    $("fuU").value = g.u; $("fuWho").value = only ? "test" : "all";
+    $("fuWho").value = only ? "test" : "all"; $("fuTwo").value = max < 2 ? "off" : for2;
     fuReach();
   }
   $("fuLive").className = "banner " + (live ? "info" : "warn");
   $("fuLive").textContent = live ? `The sender is running the follow-up version. ${followRows().length} follow-ups sent so far.`
-    : "The sender on Render is still an older version, so no follow-ups go out yet. You can set everything here now; it takes effect after Render deploys the latest code.";
-  $("fuSummary").textContent = on ? `On: up to ${max}, ${gapText(g)} apart, ${only ? "test addresses only" : "real prospects"}` : "Off: nobody gets a follow-up.";
-  $("fuToggle").textContent = on ? "Turn off" : "Turn on";
+    : "The sender on Render is still an older version, so these settings have no effect yet. Set everything here now; it applies once Render deploys the latest code.";
+  $("fuSummary").textContent = !on ? "Off: nobody gets a follow-up."
+    : `On for ${only ? "test addresses only" : "real prospects"}. Follow-up 1 after ${gapText(g)}. ` + (max < 2 ? "Follow-up 2 is off." : `Follow-up 2 after ${gapText(g2)} more${for2 === "all" ? "" : for2 === "listed" ? ", listed companies only" : ", suppliers only"}.`);
+  $("fuToggle").textContent = on ? "Turn all off" : "Turn on";
   $("fuToggle").className = on ? "btn danger" : "btn primary";
 }
 
@@ -199,22 +229,27 @@ function renderExtra(s, M) { renderFollowups(s); renderSuggestions(s, M); }
 let fuArmed = false;
 function saveFollowups() {
   const f = readFuForm();
-  if (!(f.gap.n >= 1)) return banner("The wait must be at least 1.", "warn");
-  if (!(f.max >= 1 && f.max <= 3)) return banner("Choose 1 to 3 follow-ups.", "warn");
+  if (!(f.gap.n >= 1) || (f.max > 1 && !(f.gap2.n >= 1))) return banner("Each wait must be at least 1.", "warn");
   if (f.test && !f.only.length) return banner("Enter at least one test address.", "warn");
   if (!f.test && !f.from) return banner("Choose a start date for real prospects.", "warn");
-  if (!f.test && gapMs(f.gap) < 86400000) return banner("For real prospects, wait at least 1 day.", "warn");
-  const texts = {}; for (let n = 1; n <= f.max; n++) { texts["followup_text_" + n] = $("fuText" + n).value.trim(); if (!texts["followup_text_" + n]) return banner(`Follow-up ${n} text is empty.`, "warn"); }
+  if (!f.test && (gapMs(f.gap) < 86400000 || (f.max > 1 && gapMs(f.gap2) < 86400000))) return banner("For real prospects, wait at least 1 day.", "warn");
+  const texts = {};
+  for (const k of Object.keys(FU_DEFAULT)) {
+    if (f.max < 2 && k.startsWith("followup_text_2")) continue;
+    texts[k] = $("t-" + k).value.trim(); if (!texts[k]) return banner("A follow-up text is empty.", "warn");
+  }
   if (!f.test && !fuArmed) { fuArmed = true; $("fuSave").textContent = `Confirm: real prospects (${dueNow(f)} due now)`; setTimeout(() => { fuArmed = false; if ($("fuSave")) $("fuSave").textContent = "Save follow-ups"; }, 6000); return; }
   fuArmed = false; banner(null);
   act("Follow-ups saved", async () => {
     // The start date is written before the test limit is removed, so nobody older can slip through in between.
-    await saveSettingsMap({ followup_after: f.gap.n + f.gap.u, followup_max: String(f.max), ...texts, ...(f.from ? { followup_from: f.from } : {}) });
+    await saveSettingsMap({ followup_after: f.gap.n + f.gap.u, followup_max: String(f.max), ...(f.max > 1 ? { followup_after_2: f.gap2.n + f.gap2.u, followup_2_for: f.for2 } : {}), ...texts, ...(f.from ? { followup_from: f.from } : {}) });
     await saveSettingsMap({ followup_only: f.only.join(", ") });
     fuDirty = false;
   });
 }
-document.addEventListener("input", e => { if (e.target.closest("#followPanel")) { fuDirty = true; fuReach(); } });
+document.addEventListener("input", e => { if (e.target.closest("#followPanel")) {
+  if (e.target.id === "fuReady" && e.target.value) ["followup_text_2", "followup_text_2_supplier"].forEach(k => { $("t-" + k).value = "Hi {first},\n\n" + FU2_READY[e.target.value]; });
+  fuDirty = true; fuReach(); } });
 document.addEventListener("click", e => {
   const sug = e.target.closest("button[data-sug]"); if (sug) return void runSuggestion(sug);
   if (e.target.id === "fuSave") saveFollowups();

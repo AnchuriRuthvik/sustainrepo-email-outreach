@@ -21,7 +21,7 @@ from .config import load_config
 from .sheet import Sheet
 
 INBOX_EVERY = timedelta(minutes=55)
-SENDER_VERSION = 3      # shown in last_run; the dashboard uses it to tell which features are live
+SENDER_VERSION = 4      # shown in last_run; the dashboard uses it to tell which features are live
 
 
 def now_ist(tz: str) -> datetime:

@@ -145,7 +145,9 @@ class Settings:
     followup_max: int = 2
     followup_only: set = field(default_factory=set)
     followup_from: date | None = None      # only people first emailed on or after this day
-    followup_texts: dict = field(default_factory=dict)
+    followup_texts: dict = field(default_factory=dict)      # {(number, segment): text}
+    followup_after_2: timedelta | None = None               # wait before follow-up 2 (default: same as the first)
+    followup_2_for: str = "all"                             # all | listed | supplier
 
     @classmethod
     def from_rows(cls, rows: list[list]) -> "Settings":
@@ -174,7 +176,13 @@ class Settings:
         s.followup_only = {norm_email(x) for x in re.split(r"[,;\s]+", kv.get("followup_only", "")) if "@" in x}
         start = parse_when(kv.get("followup_from", ""))
         s.followup_from = start.date() if start else None
-        s.followup_texts = {n: kv[k] for n in range(1, 6) if kv.get(k := f"followup_text_{n}", "").strip()}
+        for n in (1, 2):
+            for seg, key in (("listed", f"followup_text_{n}"), ("supplier", f"followup_text_{n}_supplier")):
+                if kv.get(key, "").strip():
+                    s.followup_texts[(n, seg)] = kv[key]
+        s.followup_after_2 = parse_gap(kv.get("followup_after_2", ""))
+        who = kv.get("followup_2_for", "").strip().lower()
+        s.followup_2_for = who if who in {"listed", "supplier"} else "all"
         return s
 
 
@@ -366,6 +374,7 @@ class FollowUp:
     body: str              # the original body
     first_sent: datetime
     number: int            # 1 for the first follow-up, 2 for the second
+    segment: str = "listed"        # "listed" (BRSR) or "supplier"
 
 
 def followup_history(activity: list[list]) -> dict[str, list[datetime]]:
@@ -400,11 +409,12 @@ def due_followups(contacts: list[list], companies: list[list], bulk: list[list],
     rows = []
     for i, r in enumerate(contacts[1:], start=2):     # H email, K sent, L replied, B rank, E name, C company
         subj, body = (cell(r, 13), cell(r, 14)) if cell(r, 13) else drafts.get(cell(r, 1), ("", ""))
-        rows.append(("contacts", i, cell(r, 7), cell(r, 10), cell(r, 11), cell(r, 4), cell(r, 2), subj, body))
+        rows.append(("contacts", i, cell(r, 7), cell(r, 10), cell(r, 11), cell(r, 4), cell(r, 2), subj, body, "listed"))
     for i, r in enumerate(bulk[1:], start=2):         # C email, M sent, N replied, B name, A company, J/K draft
-        rows.append(("bulk", i, cell(r, 2), cell(r, 12), cell(r, 13), cell(r, 1), cell(r, 0), cell(r, 9), cell(r, 10)))
+        segment = "listed" if cell(r, 7).lower().startswith("listed") else "supplier"      # H = Listed?
+        rows.append(("bulk", i, cell(r, 2), cell(r, 12), cell(r, 13), cell(r, 1), cell(r, 0), cell(r, 9), cell(r, 10), segment))
     out = []
-    for src, row, email, sent, replied, name, company, subj, body in rows:
+    for src, row, email, sent, replied, name, company, subj, body, segment in rows:
         e = norm_email(email)
         if not e or not SENT_AT_RE.match(sent) or replied or not subj or not body:
             continue
@@ -418,25 +428,46 @@ def due_followups(contacts: list[list], companies: list[list], bulk: list[list],
         done = sorted(history.get(e, []))
         if len(done) >= s.followup_max:
             continue
-        last_touch = max([first] + done)
-        if now - last_touch < s.followup_after:
+        number = len(done) + 1
+        if number >= 2 and s.followup_2_for not in ("all", segment):
             continue
-        out.append(FollowUp(src, row, e, name, company, subj, body, first, len(done) + 1))
+        gap = s.followup_after if number == 1 else (s.followup_after_2 or s.followup_after)
+        if now - max([first] + done) < gap:
+            continue
+        out.append(FollowUp(src, row, e, name, company, subj, body, first, number, segment))
     out.sort(key=lambda f: f.first_sent)
     return out
 
 
+FOLLOWUP_DEFAULTS = {
+    (1, "listed"): "Hi {first},\n\nFollowing up on my note below. Would a quick review of {company}'s last BRSR help, "
+                   "flagging what an assurer may question? Happy to do it at no cost.",
+    (1, "supplier"): "Hi {first},\n\nFollowing up on my note below. Would a one-page guide to getting {topic}-ready help? "
+                     "Happy to send it.",
+    (2, "listed"): "Hi {first},\n\nLast note from me. Should I close the loop, or is this worth a look next quarter?",
+    (2, "supplier"): "Hi {first},\n\nLast note from me. Should I close the loop, or is this worth a look next quarter?",
+}
+
+
+def short_company(name: str) -> str:
+    """'Omco Enterprises Private Limited' -> 'Omco Enterprises'."""
+    out = re.sub(r"[\s,]+(?:(?:private|pvt|public|limited|ltd)\b\.?[\s,]*)+$", "", name.strip(), flags=re.I).strip()
+    return out or "your company"
+
+
+def topic_of(body: str) -> str:
+    """What the first email was mostly about: whichever of CBAM and PCF comes first, else GHG."""
+    m = re.search(r"\bCBAM\b|\bPCFs?\b|product carbon footprint", body, re.I)
+    if not m:
+        return "GHG"
+    return "CBAM" if m.group(0).upper() == "CBAM" else "PCF"
+
+
 def followup_body(f: FollowUp, texts: dict | None = None) -> str:
-    """The text from Settings (followup_text_1, ...) if filled, else the built-in one."""
-    custom = (texts or {}).get(f.number)
-    if custom:
-        return custom.replace("{first}", first_name(f.name)).replace("{company}", f.company or "your company")
-    hi = f"Hi {first_name(f.name)},"
-    if f.number == 1:
-        return (f"{hi}\n\nJust following up on my note below. Is this something your team is looking at this year?"
-                "\n\nIf someone else handles it, I'd be grateful if you could point me to them.")
-    return (f"{hi}\n\nI won't keep filling your inbox, so this is my last note on this. "
-            "If ESG data requests or BRSR reporting become a priority, just reply and I'll send over a short overview.")
+    key = (min(f.number, 2), f.segment)
+    text = (texts or {}).get(key) or FOLLOWUP_DEFAULTS[key]
+    return (text.replace("{first}", first_name(f.name)).replace("{company}", short_company(f.company))
+            .replace("{topic}", topic_of(f.body)))
 
 
 def window_ok(now: datetime, s: Settings, ctx: Context, run_every_minutes: int = 10) -> tuple[bool, str]:
