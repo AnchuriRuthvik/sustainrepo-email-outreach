@@ -159,12 +159,51 @@ function renderFollowups(s) {
   $("fuToggle").className = on ? "btn danger" : "btn primary";
 }
 
+/* ── Rewritten drafts (new-drafts.js): loaded into the sheet with one button ── */
+let draftsAsked = false;
+function fetchDrafts() {
+  if (draftsAsked) return; draftsAsked = true;
+  const el = document.createElement("script"); el.src = "new-drafts.js"; el.onload = () => { if (D) render(); }; document.head.append(el);
+}
+/* Only rows that are still the same person, not emailed, and still hold the old bulleted text. */
+function draftsToLoad(bulk, companies) {
+  const isOld = t => /^\* /m.test(t);
+  return (window.NEW_DRAFTS || []).filter(d => {
+    const row = (d.t === "B" ? bulk : companies)[d.r - 1]; if (!row) return false;
+    if (d.t === "L") return c(row,0) === d.k && isOld(c(row,8)) && !(d.h && low(c(row,9)) === "hold");
+    return low(c(row,2)) === low(d.k) && !c(row,12) && !c(row,13) && isOld(c(row,10)) && !(d.h && low(c(row,15)) === "hold");
+  });
+}
+async function loadDrafts() {
+  const bulk = await getValues(RANGES.bulk), companies = await getValues(RANGES.companies), list = draftsToLoad(bulk, companies), today = todayIST();
+  const put = async (tab, from, to, rows) => {                 // rows: Map row -> cells; null leaves a cell as it is
+    const nums = [...rows.keys()].sort((a, b) => a - b), width = to.charCodeAt(0) - from.charCodeAt(0) + 1;
+    for (let i = 0; i < nums.length;) {
+      const start = nums[i], block = []; let j = i;
+      while (j < nums.length && nums[j] < start + 150) j++;
+      for (let n = start; n <= nums[j - 1]; n++) block.push(rows.get(n) || Array(width).fill(null));
+      await setValues(`${tab}!${from}${start}:${to}${nums[j - 1]}`, block); i = j;
+    }
+  };
+  const pick = (t, h, f) => new Map(list.filter(d => d.t === t && d.h === h).map(d => [d.r, f(d)]));
+  // Approvals first: a rewritten draft must be reviewed again before it can go out.
+  await put("'Bulk list'", "P", "P", new Map([...pick("B", false, () => [""]), ...pick("B", true, () => ["Hold"])]));
+  await put("Companies", "J", "J", new Map([...pick("L", false, () => [""]), ...pick("L", true, () => ["Hold"])]));
+  await put("'Bulk list'", "J", "L", pick("B", false, d => [d.s, d.b, today]));
+  await put("Companies", "H", "I", pick("L", false, d => [d.s, d.b]));
+}
+
 /* ── Suggestions ──────────────────────────────────────────────────────── */
 function buildSuggestions(s, M) {
   const out = [], blk = blocked(), people = sheetPeople(), bounced = new Set();
   (D.dne || []).slice(1).forEach(r => { if (low(c(r,1)).startsWith("bounce")) bounced.add(low(c(r,0))); });
   const sent = people.filter(p => isCounted(p.sent));
   const pct = (a, b) => Math.round(a / b * 1000) / 10;
+
+  const nd = draftsToLoad(D.bulk || [], D.companies || []), nw = nd.filter(d => !d.h).length, nh = nd.length - nw;
+  if (nd.length) out.push({ id: "newdrafts", level: "good", tag: "Drafts", title: `${nw} old drafts are rewritten in the new short style`,
+    text: `Loading replaces the old text in your sheet. Nothing is sent: every one waits for your approval in Review, unless auto-approve is on.${nh ? ` ${nh} go on hold: Panasonic Life Science (your client) and Jindal Stainless (a live deal).` : ""}`,
+    actions: autoOn(s) ? [["go", "Turn auto-approve off first", "controls"]] : [["loaddrafts", "Load new drafts", ""]] });
 
   people.filter(p => p.replied && !/earlier/i.test(p.sent)).forEach(p => out.push({ id: "reply:" + p.email, level: "good", tag: "Reply",
     title: `${p.name || p.email} replied`, text: `${p.company}, ${p.email}. Answer from your GoDaddy inbox. No more automatic emails go to this company.`, actions: [] }));
@@ -235,6 +274,7 @@ async function runSuggestion(btn) {
   sugArmed = "";
   if (a === "block") return act(`${arg} blocked`, async () => { const n = (await getValues(RANGES.dne)).length + 1;
     await setValues(`'Do not email'!A${n}:E${n}`, [["@" + arg, "blocked", todayIST(), x.title, "you (dashboard)"]]); });
+  if (a === "loaddrafts") return act("New drafts loaded", loadDrafts);
   if (a === "nocatch") return act("Catch-all sends stopped", () => saveSettingsMap({ catchall_share: "0" }));
   if (a === "holdnoname") { const gs = model().groups.filter(g => g.kind === "bulk" && g.state !== "held" && g.ready.length && g.ready.every(p => !p.name));
     return act(`${gs.length} on hold`, async () => {
@@ -263,7 +303,7 @@ function renderStops(s, M) {
     b.textContent = isStopped(g, s) ? "Allow follow-ups" : "Stop follow-ups"; box.append(b);
   });
 }
-function renderExtra(s, M) { renderAuto(s, M); renderFollowups(s); renderSuggestions(s, M); }
+function renderExtra(s, M) { fetchDrafts(); renderAuto(s, M); renderFollowups(s); renderSuggestions(s, M); }
 
 let fuArmed = false;
 function saveFollowups() {
