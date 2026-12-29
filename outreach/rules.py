@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import random
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
@@ -148,6 +149,7 @@ class Settings:
     followup_texts: dict = field(default_factory=dict)      # {(number, segment): text}
     followup_after_2: timedelta | None = None               # wait before follow-up 2 (default: same as the first)
     followup_for: dict = field(default_factory=lambda: {1: "all", 2: "all"})      # n -> all | listed | supplier | off
+    followup_days: str = "any"                              # any | weekdays | weekends
     followup_stop: set = field(default_factory=set)         # domains or addresses that get no follow-ups
     auto_approve: bool = False                              # new-style drafts send without a review
 
@@ -188,6 +190,8 @@ class Settings:
             s.followup_for[n] = who if who in {"listed", "supplier", "off"} else "all"
         if s.followup_max < 2:
             s.followup_for[2] = "off"
+        days = kv.get("followup_days", "").strip().lower()
+        s.followup_days = days if days in {"weekdays", "weekends"} else "any"
         s.followup_stop = {x.lower().lstrip("@") for x in re.split(r"[,;\s]+", kv.get("followup_stop", "")) if x}
         s.auto_approve = is_yes(kv.get("auto_approve", "no"))
         return s
@@ -453,8 +457,26 @@ def due_followups(contacts: list[list], companies: list[list], bulk: list[list],
         if now - max([first] + [t for t, _ in done]) < gap:
             continue
         out.append(FollowUp(src, row, e, name, company, subj, body, first, number, segment))
+    # No more than the usual number of people at one company on one day.
+    today = Counter(company_key(e) for e, sent in history.items() for t, _ in sent if t.date() == now.date())
+    out = [f for f in out if today[company_key(f.email)] < s.per_company_per_day]
     out.sort(key=lambda f: f.first_sent)
     return out
+
+
+def sent_subject(sent_log: list[list], email: str, first_sent: datetime) -> str:
+    """Subject of the first email to this person, from the Sent log tab."""
+    for r in sent_log[1:]:
+        when = parse_when(cell(r, 1))
+        if norm_email(cell(r, 0)) == email and when and when.date() == first_sent.date() and not cell(r, 2).lower().startswith("re:"):
+            return cell(r, 2)
+    return ""
+
+
+def followup_day_ok(now: datetime, s: Settings) -> bool:
+    if s.followup_only or s.followup_days == "any":      # test addresses get theirs on any day
+        return True
+    return (now.weekday() >= 5) == (s.followup_days == "weekends")
 
 
 FOLLOWUP_DEFAULTS = {
@@ -489,9 +511,9 @@ def followup_body(f: FollowUp, texts: dict | None = None) -> str:
 
 
 def window_ok(now: datetime, s: Settings, ctx: Context, run_every_minutes: int = 10) -> tuple[bool, str]:
-    """The fixed checks (no random slot): weekday, hours, cap, gap since the last send."""
-    if not s.send_on_weekends and now.weekday() >= 5:
-        return False, "weekend"
+    """The fixed checks for a follow-up (no random slot): day, hours, cap, gap since the last send."""
+    if not followup_day_ok(now, s):
+        return False, f"follow-ups go out on {s.followup_days}"
     start = now.replace(hour=s.window_start_hour, minute=0, second=0, microsecond=0)
     end = now.replace(hour=s.window_end_hour, minute=0, second=0, microsecond=0)
     if not (start <= now < end):

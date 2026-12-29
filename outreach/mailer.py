@@ -153,27 +153,48 @@ def file_in_sent(msg: EmailMessage, *, host: str, user: str, password: str) -> N
         print(f"note: could not file a copy in Sent: {e}")
 
 
-def find_sent_message_id(*, host: str, user: str, password: str, to_email: str, subject: str) -> str | None:
-    """Message-ID of the latest email in the Sent folder to this address with this subject (for threading)."""
-    want = re.sub(r"\s+", " ", subject).strip().lower()
-    try:
-        with imaplib.IMAP4_SSL(host, 993, timeout=20) as imap:
-            imap.login(user, password)
-            imap.select(f'"{find_sent_folder(imap)}"', readonly=True)
-            status, data = imap.search(None, "TO", f'"{to_email}"')
-            ids = (data[0].split() if status == "OK" and data and data[0] else [])[-20:]
-            for num in reversed(ids):
-                st, parts = imap.fetch(num, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT)])")
-                if st != "OK" or not parts or not isinstance(parts[0], tuple):
-                    continue
-                from email import message_from_bytes
-                from email.header import decode_header, make_header
-                h = message_from_bytes(parts[0][1])
-                subj = re.sub(r"\s+", " ", str(make_header(decode_header(h.get("Subject", ""))))).strip().lower()
-                if subj == want and h.get("Message-ID"):
-                    imap.logout()
-                    return h["Message-ID"].strip()
-            imap.logout()
-    except Exception as e:  # noqa: BLE001 - a follow-up still goes out, just not threaded
-        print(f"note: could not find the original in Sent: {e}")
-    return None
+def original_text(msg) -> str:
+    """The body as it was written: our signature, the opt-out line and any quoted text removed."""
+    part = msg.get_body(("plain",))
+    text = part.get_content() if part else ""
+    text = re.split(r"\n\s*Thanks (?:&|and) Regards", text.replace("\r\n", "\n"), maxsplit=1)[0]
+    return text.strip()
+
+
+def pick_original(messages: list, first_sent) -> dict | None:
+    """Among emails to one person, the first email itself: not a reply, sent closest to first_sent (IST)."""
+    from datetime import timedelta, timezone
+    from email.utils import parsedate_to_datetime
+    ist = timezone(timedelta(hours=5, minutes=30))
+    best = None
+    for m in messages:
+        subject = re.sub(r"\s+", " ", str(m.get("Subject", ""))).strip()
+        if not subject or re.match(r"re:", subject, re.I) or not m.get("Message-ID"):
+            continue
+        try:
+            when = parsedate_to_datetime(str(m["Date"]))
+            when = when.astimezone(ist).replace(tzinfo=None) if when.tzinfo else when
+        except (TypeError, ValueError):
+            continue
+        gap = abs((when - first_sent).total_seconds())
+        if gap <= 86400 and (best is None or gap < best[0]):
+            best = (gap, {"message_id": str(m["Message-ID"]).strip(), "subject": subject, "body": original_text(m)})
+    return best[1] if best else None
+
+
+def find_original(*, host: str, user: str, password: str, to_email: str, first_sent) -> dict | None:
+    """The email this person really received, read from the Sent folder. Raises if the mailbox cannot be read."""
+    from email import message_from_bytes, policy
+    with imaplib.IMAP4_SSL(host, 993, timeout=20) as imap:
+        imap.login(user, password)
+        imap.select(f'"{find_sent_folder(imap)}"', readonly=True)
+        status, data = imap.search(None, "TO", f'"{to_email}"')
+        if status != "OK":
+            raise RuntimeError("Sent folder search failed")
+        found = []
+        for num in (data[0].split() if data and data[0] else [])[-20:]:
+            st, parts = imap.fetch(num, "(BODY.PEEK[])")
+            if st == "OK" and parts and isinstance(parts[0], tuple):
+                found.append(message_from_bytes(parts[0][1], policy=policy.default))
+        imap.logout()
+    return pick_original(found, first_sent)

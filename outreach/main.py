@@ -21,7 +21,7 @@ from .config import load_config
 from .sheet import Sheet
 
 INBOX_EVERY = timedelta(minutes=55)
-SENDER_VERSION = 5      # shown in last_run; the dashboard uses it to tell which features are live
+SENDER_VERSION = 6      # shown in last_run; the dashboard uses it to tell which features are live
 
 
 def now_ist(tz: str) -> datetime:
@@ -183,18 +183,30 @@ def send_followup(sheet: Sheet, cfg, data: dict, settings: rules.Settings, ctx, 
         log.append(f"{len(due)} follow-up(s) due, not sent: {why}")
         return False
     f = due[0]
-    subject = f.subject if f.subject.lower().startswith("re:") else f"Re: {f.subject}"
-    label = f"{subject} (follow-up {f.number}, {f.source} row {f.row})"
     if settings.dry_run:
-        log.append(f"dry run: would send {label} to {f.email}")
+        log.append(f"dry run: would send follow-up {f.number} to {f.email}")
         return False
-    parent = mailer.find_sent_message_id(host=cfg.imap_host, user=cfg.sender_email, password=cfg.sender_password,
-                                         to_email=f.email, subject=f.subject)
+    # The draft in the sheet may have been rewritten since, so quote and thread the email that was really sent.
+    try:
+        original = mailer.find_original(host=cfg.imap_host, user=cfg.sender_email, password=cfg.sender_password,
+                                        to_email=f.email, first_sent=f.first_sent)
+    except Exception as e:  # noqa: BLE001 - try again on the next run
+        log.append(f"follow-up to {f.email} waits, Sent folder not readable: {e}")
+        return False
+    if original:
+        f.subject, f.body = original["subject"], original["body"]
+    else:
+        f.subject = rules.sent_subject(data["sent_log"], f.email, f.first_sent) or f.subject
+    subject = f"Re: {f.subject}"
+    label = f"{subject} (follow-up {f.number}, {f.source} row {f.row})"
+    text = rules.followup_body(f, settings.followup_texts)
+    if not original:
+        text = text.replace("my note below", "my earlier note")
     msg = mailer.build_message(sender_email=cfg.sender_email, sender_name=cfg.sender_name, to_email=f.email,
-                               subject=subject, body=rules.followup_body(f, settings.followup_texts), in_reply_to=parent,
-                               quote=(f.first_sent.strftime("%d %b %Y, %H:%M"), f.body))
+                               subject=subject, body=text, in_reply_to=original and original["message_id"],
+                               quote=(f.first_sent.strftime("%d %b %Y, %H:%M"), f.body) if original else None)
     # Log first, so a crash after sending can never cause a second follow-up.
-    sheet.append("activity", [[fmt(now), "follow-up", f.email, f.company, label + ("" if parent else " [not threaded]")]])
+    sheet.append("activity", [[fmt(now), "follow-up", f.email, f.company, label + ("" if original else " [not threaded]")]])
     try:
         mailer.send(msg, host=cfg.smtp_host, port=cfg.smtp_port, user=cfg.sender_email, password=cfg.sender_password)
     except Exception as e:  # noqa: BLE001
@@ -203,7 +215,7 @@ def send_followup(sheet: Sheet, cfg, data: dict, settings: rules.Settings, ctx, 
         return True
     sheet.append("sent_log", [[f.email, fmt(now), subject, "sender (follow-up)"]])
     mailer.file_in_sent(msg, host=cfg.imap_host, user=cfg.sender_email, password=cfg.sender_password)
-    log.append(f"follow-up {f.number} sent to {f.email}" + ("" if parent else " (not threaded)"))
+    log.append(f"follow-up {f.number} sent to {f.email}" + ("" if original else " (not threaded)"))
     return True
 
 

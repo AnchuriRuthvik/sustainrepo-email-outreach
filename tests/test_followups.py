@@ -140,3 +140,51 @@ def test_auto_approve_skips_held_and_old_style_drafts():
     con[1][1], con[1][7], con[1][8], con[1][13], con[1][14] = "7", "z@z.com", "valid", "S", "Hi Z,\n\nShort?"
     com = [["h"] * 10, ["7"] + [""] * 9]
     assert rules.contact_leads(con, com) == [] and len(rules.contact_leads(con, com, True)) == 1
+
+
+def sent_mail(subject, date, body="Hi R,\n\n* old point"):
+    m = mailer.build_message(sender_email=ME, sender_name="R", to_email="a@x.com", subject=subject, body=body)
+    del m["Date"]; m["Date"] = date
+    return m
+
+
+def test_original_email_is_read_back_not_the_rewritten_draft():
+    first = sent_mail("Old subject", "Mon, 07 Dec 2026 05:40:00 +0000")
+    reply = sent_mail("Re: Old subject", "Mon, 07 Dec 2026 06:40:00 +0000")
+    other = sent_mail("Quotation", "Fri, 20 Nov 2026 06:40:00 +0000")
+    got = mailer.pick_original([other, first, reply], datetime(2026, 12, 7, 11, 10))
+    assert got["subject"] == "Old subject" and got["message_id"] == first["Message-ID"]
+    assert got["body"] == "Hi R,\n\n\u2022 old point"
+    assert mailer.pick_original([other], datetime(2026, 12, 7, 11, 10)) is None
+
+
+def test_followup_days_and_per_company_limit():
+    s = settings(followup_from="2026-11-16", followup_days="weekends", followup_after="4d")
+    sat, mon = datetime(2027, 1, 2, 12, 0), datetime(2027, 1, 4, 12, 0)
+    assert rules.window_ok(sat, s, ctx())[0] and not rules.window_ok(mon, s, ctx())[0]
+    assert rules.should_send_now(sat, s, ctx())[1] == "weekend"          # no first emails on a weekend
+    test = settings(followup_days="weekends", followup_only="a@x.com")
+    assert rules.window_ok(mon, test, ctx())[0]
+    bulk = HDR + [bulk_row(f"p{i}@x.com") for i in range(3)]
+    act = [["h"]] + [["2027-01-02 11:00", "follow-up", f"p{i}@x.com"] for i in range(2)]
+    assert rules.due_followups(HDR, HDR, bulk, act, ctx(), s, sat) == []
+    assert len(rules.due_followups(HDR, HDR, bulk, HDR, ctx(), s, sat)) == 3
+
+
+def test_send_followup_end_to_end(monkeypatch):
+    from types import SimpleNamespace
+    from outreach import main
+    sent, added = [], []
+    monkeypatch.setattr(mailer, "find_original", lambda **k: {"message_id": "<m@x>", "subject": "Real subject", "body": "Hi R,\n\nCBAM text"})
+    monkeypatch.setattr(mailer, "send", lambda m, **k: sent.append(m))
+    monkeypatch.setattr(mailer, "file_in_sent", lambda m, **k: None)
+    cfg = SimpleNamespace(imap_host="", smtp_host="", smtp_port=1, sender_email=ME, sender_name="R", sender_password="")
+    sheet = SimpleNamespace(append=lambda tab, rows: added.append((tab, rows)))
+    data = dict(contacts=HDR, companies=HDR, bulk=HDR + [bulk_row("a@x.com")], activity=HDR, sent_log=HDR)
+    s = settings(followup_from="2026-11-16", followup_days="weekends", followup_after="4d", dry_run="no")
+    log = []
+    assert main.send_followup(sheet, cfg, data, s, ctx(), datetime(2027, 1, 2, 12, 0), log) and len(sent) == 1
+    assert sent[0]["Subject"] == "Re: Real subject" and sent[0]["In-Reply-To"] == "<m@x>"
+    text = sent[0].get_body(("plain",)).get_content()
+    assert "CBAM-ready" in text and "> CBAM text" in text and added[0][1][0][1] == "follow-up"
+    assert not main.send_followup(sheet, cfg, data, s, ctx(), datetime(2027, 1, 4, 12, 0), log) and len(sent) == 1

@@ -1,5 +1,5 @@
 /* Outreach Desk: follow-up controls and the Suggestions tab. Uses the helpers in index.html. */
-const FU_SENDER_VERSION = 5;                 // first sender version with these follow-up settings
+const FU_SENDER_VERSION = 6;                 // first sender version with these follow-up settings
 const FU_KEYS = {
   followup_enabled: "yes = send follow-ups to people who have not replied; no = off",
   followup_after: "Wait before follow-up 1: 4d = 4 days, 36h = 36 hours, 5m = 5 minutes",
@@ -10,6 +10,7 @@ const FU_KEYS = {
   auto_approve: "yes = new-style drafts are sent without a review; no = you approve each one",
   followup_2_for: "Who gets follow-up 2: all, listed, supplier or off",
   followup_only: "If filled, follow-ups go ONLY to these addresses (comma separated), for testing",
+  followup_days: "Days follow-ups go out: any, weekdays or weekends (test addresses: any day)",
   followup_from: "Only follow up people whose first email went out on or after this date",
   followup_text_1: "Follow-up 1, listed companies. {first}, {company} and {topic} are filled in",
   followup_text_1_supplier: "Follow-up 1, suppliers",
@@ -63,6 +64,7 @@ const FREE_MAIL = /^(gmail|yahoo|hotmail|outlook|live|rediffmail|icloud|aol|prot
 const stopKeys = g => [...new Set(g.people.map(p => low(p.email)).filter(e => e.includes("@")).map(e => FREE_MAIL.test(domain(e)) ? e : domain(e)))];
 const isStopped = (g, s) => { const st = stopSet(s), k = stopKeys(g); return k.length > 0 && k.every(x => st.has(x)); };
 const forOf = (s, n) => { const v = low(s[`followup_${n}_for`]?.v || ""); return n === 2 && parseInt(s.followup_max?.v || "2", 10) < 2 ? "off" : ["listed", "supplier", "off"].includes(v) ? v : "all"; };
+const daysOf = s => { const v = low(s.followup_days?.v || ""); return ["weekdays", "weekends"].includes(v) ? v : "any"; };
 const autoOn = s => YES.has(low(s.auto_approve?.v || "no"));
 /* Used by index.html: an unreviewed new-style draft counts as approved while auto-approve is on. Old-style drafts have "* " bullets. */
 function autoApproved(body) { return autoOn(settings()) && !/^\* /m.test(body); }
@@ -86,7 +88,7 @@ function dueNow(cfg) {
 function readFuForm() {
   return {
     gap: { n: parseFloat($("fuN").value), u: $("fuU").value }, gap2: { n: parseFloat($("fuN2").value), u: $("fuU2").value },
-    who: { 1: $("fuOne").value, 2: $("fuTwo").value },
+    days: $("fuDays").value, who: { 1: $("fuOne").value, 2: $("fuTwo").value },
     test: $("fuWho").value === "test", from: $("fuFrom").value,
     only: $("fuWho").value === "test" ? $("fuOnly").value.toLowerCase().split(/[,;\s]+/).filter(e => e.includes("@")) : []
   };
@@ -104,7 +106,7 @@ function fuReach() {
   $("fuReach").textContent = f.test
     ? `Test: only ${f.only.length || "no"} address${f.only.length === 1 ? "" : "es"} can get follow-ups. ${n} due now.`
     : !f.from ? "Choose a start date. Without one, no follow-ups are sent."
-    : `With these settings, ${n} ${n === 1 ? "person is" : "people are"} due a follow-up now. Follow-ups use the daily cap before new emails.`;
+    : `With these settings, ${n} ${n === 1 ? "person is" : "people are"} due a follow-up now. They go out${f.days === "any" ? "" : " on " + f.days} within the daily cap, oldest first.`;
 }
 const fuWait = (id, label, g) => `<label class="f" for="fuN${id}"><span id="fuWaitLabel${id || 1}">${label}</span><span style="display:flex;gap:8px"><input id="fuN${id}" type="number" min="1" step="1" value="${g.n}">
   <select id="fuU${id}" aria-label="Unit" style="${FU_FIELD};width:auto">${[["d","days"],["h","hours"],["m","minutes"]].map(([v, t]) => `<option value="${v}"${g.u === v ? " selected" : ""}>${t}</option>`).join("")}</select></span></label>`;
@@ -126,6 +128,8 @@ function renderFollowups(s) {
       <div class="grid2">
         <label class="f" for="fuWho">Who gets them<select id="fuWho" style="${FU_FIELD}">
           <option value="test">Test addresses only</option><option value="all">Real prospects</option></select></label>
+        <label class="f" for="fuDays">Send them on<select id="fuDays" style="${FU_FIELD}">
+          <option value="weekends">Weekends only</option><option value="weekdays">Weekdays only</option><option value="any">Any day</option></select></label>
         <label class="f" for="fuOnly" id="fuOnlyRow">Test addresses<input id="fuOnly" type="text" autocomplete="off" value="${esc(only)}"></label>
         <label class="f" for="fuFrom" id="fuFromRow">First emailed on or after<input id="fuFrom" type="date" style="${FU_FIELD}" value="${esc((s.followup_from?.v || "").slice(0, 10))}"></label>
       </div>
@@ -146,14 +150,14 @@ function renderFollowups(s) {
       <p class="note">${stopSet(s).size ? "Follow-ups stopped for: " + esc([...stopSet(s)].join(", ")) + ". " : ""}To stop them for one company, open Review, choose Approved, and press Stop follow-ups on its card.</p>
       <p class="note" id="fuReach"></p>
       <div class="actions"><button class="btn primary" id="fuSave" type="button">Save follow-ups</button></div>`;
-    $("fuWho").value = only ? "test" : "all"; $("fuOne").value = who[1]; $("fuTwo").value = who[2];
+    $("fuWho").value = only ? "test" : "all"; $("fuDays").value = daysOf(s); $("fuOne").value = who[1]; $("fuTwo").value = who[2];
     fuReach();
   }
   $("fuLive").className = "banner " + (live ? "info" : "warn");
   $("fuLive").textContent = live ? `The sender is running the follow-up version. ${followRows().length} follow-ups sent so far.`
     : "The sender on Render is still an older version, so these settings have no effect yet. Set everything here now; it applies once Render deploys the latest code.";
   $("fuSummary").textContent = !on ? "Off: nobody gets a follow-up."
-    : `On for ${only ? "test addresses only" : "real prospects"}. ` + [1, 2].map(n => who[n] === "off" ? `Follow-up ${n} is off.`
+    : `On for ${only ? "test addresses only" : "real prospects"}, ${{ any: "any day", weekdays: "on weekdays", weekends: "on weekends" }[only ? "any" : daysOf(s)]}. ` + [1, 2].map(n => who[n] === "off" ? `Follow-up ${n} is off.`
       : `Follow-up ${n} after ${gapText(n === 1 ? g : g2)}${who[n] === "all" ? "" : who[n] === "listed" ? ", listed companies only" : ", suppliers only"}.`).join(" ");
   $("fuToggle").textContent = on ? "Turn all off" : "Turn on";
   $("fuToggle").className = on ? "btn danger" : "btn primary";
@@ -311,6 +315,7 @@ function saveFollowups() {
   const on1 = f.who[1] !== "off", on2 = f.who[2] !== "off";
   if ((on1 && !(f.gap.n >= 1)) || (on2 && !(f.gap2.n >= 1))) return banner("Each wait must be at least 1.", "warn");
   if (f.test && !f.only.length) return banner("Enter at least one test address.", "warn");
+  if (!f.test && senderVersion(settings()) < FU_SENDER_VERSION) return banner("Render needs the latest sender code before follow-ups can go to real prospects.", "warn");
   if (!f.test && !f.from) return banner("Choose a start date for real prospects.", "warn");
   if (!f.test && ((on1 && gapMs(f.gap) < 86400000) || (on2 && gapMs(f.gap2) < 86400000))) return banner("For real prospects, wait at least 1 day.", "warn");
   const texts = {};
@@ -322,7 +327,7 @@ function saveFollowups() {
   fuArmed = false; banner(null);
   act("Follow-ups saved", async () => {
     // The start date is written before the test limit is removed, so nobody older can slip through in between.
-    await saveSettingsMap({ followup_after: f.gap.n + f.gap.u, followup_max: "2", followup_after_2: f.gap2.n + f.gap2.u, followup_1_for: f.who[1], followup_2_for: f.who[2], ...texts, ...(f.from ? { followup_from: f.from } : {}) });
+    await saveSettingsMap({ followup_after: f.gap.n + f.gap.u, followup_max: "2", followup_days: f.days, followup_after_2: f.gap2.n + f.gap2.u, followup_1_for: f.who[1], followup_2_for: f.who[2], ...texts, ...(f.from ? { followup_from: f.from } : {}) });
     await saveSettingsMap({ followup_only: f.only.join(", ") });
     fuDirty = false;
   });
