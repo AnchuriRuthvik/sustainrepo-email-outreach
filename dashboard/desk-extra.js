@@ -169,6 +169,23 @@ let draftsAsked = false;
 function fetchDrafts() {
   if (draftsAsked) return; draftsAsked = true;
   const el = document.createElement("script"); el.src = "new-drafts.js"; el.onload = () => { if (D) render(); }; document.head.append(el);
+  const e2 = document.createElement("script"); e2.src = "brsr-contacts.js"; e2.onload = () => { if (D) render(); }; document.head.append(e2);
+}
+/* ── BRSR contacts (brsr-contacts.js: company, name, email, hold, NSE symbol): added under the Bulk list, skipping anyone already listed ── */
+function contactsToAdd(bulk, contacts, sentlog) {
+  const have = new Set([...bulk.map(r => low(c(r,2))), ...contacts.map(r => low(c(r,7))), ...sentlog.map(r => low(c(r,0)))]);
+  return (window.NEW_CONTACTS || []).filter(x => !have.has(low(x[2])));
+}
+async function loadContacts() {
+  const bulk = await getValues(RANGES.bulk), list = contactsToAdd(bulk, await getValues(RANGES.contacts), await getValues(RANGES.sentlog));
+  let last = bulk.length; while (last > 1 && !c(bulk[last - 1], 0) && !c(bulk[last - 1], 2)) last--;
+  if (last + list.length > 2990) throw new Error("The Bulk list has no room for these rows.");
+  for (let i = 0; i < list.length; i += 150) {
+    const part = list.slice(i, i + 150), a = last + 1 + i, z = a + part.length - 1;
+    // Holds first, so a live deal is never listed without its hold.
+    await setValues(`'Bulk list'!P${a}:P${z}`, part.map(x => [x[3] ? "Hold" : ""]));
+    await setValues(`'Bulk list'!A${a}:G${z}`, part.map(x => [x[0], x[1], x[2], "", "", "Listed company (files a BRSR)", "BRSR contact from NSE filings, added 31 Dec. NSE symbol: " + x[4]]));
+  }
 }
 /* Only rows that are still the same person, not emailed, and still hold the old bulleted text. */
 function draftsToLoad(bulk, companies) {
@@ -209,6 +226,11 @@ function buildSuggestions(s, M) {
   if (nd.length) out.push({ id: "newdrafts", level: "good", tag: "Drafts", title: `${nw} old drafts are rewritten in the new short style`,
     text: `Loading replaces the old text in your sheet. Nothing is sent: every one waits for your approval in Review, unless auto-approve is on.${nh ? ` ${nh} go on hold: Panasonic Life Science (your client) and Jindal Stainless (a live deal).` : ""}`,
     actions: autoOn(s) ? [["go", "Turn auto-approve off first", "controls"]] : [["loaddrafts", "Load new drafts", ""]] });
+
+  const nc = contactsToAdd(D.bulk || [], D.contacts || [], D.sentlog || []);
+  if (nc.length) out.push({ id: "newcontacts", level: "good", tag: "Contacts", title: `${nc.length} BRSR contacts are ready to add`,
+    text: `They go at the end of your Bulk list. The daily run then checks each address and drafts the email. ${nc.filter(x => x[3]).length} are clients or live deals and go in on Hold.`,
+    actions: [["loadcontacts", "Add them to the Bulk list", ""]] });
 
   people.filter(p => p.replied && !/earlier/i.test(p.sent)).forEach(p => out.push({ id: "reply:" + p.email, level: "good", tag: "Reply",
     title: `${p.name || p.email} replied`, text: `${p.company}, ${p.email}. Answer from your GoDaddy inbox. No more automatic emails go to this company.`, actions: [] }));
@@ -280,6 +302,7 @@ async function runSuggestion(btn) {
   if (a === "block") return act(`${arg} blocked`, async () => { const n = (await getValues(RANGES.dne)).length + 1;
     await setValues(`'Do not email'!A${n}:E${n}`, [["@" + arg, "blocked", todayIST(), x.title, "you (dashboard)"]]); });
   if (a === "loaddrafts") return act("New drafts loaded", loadDrafts);
+  if (a === "loadcontacts") return act("BRSR contacts added", loadContacts);
   if (a === "nocatch") return act("Catch-all sends stopped", () => saveSettingsMap({ catchall_share: "0" }));
   if (a === "holdnoname") { const gs = model().groups.filter(g => g.kind === "bulk" && g.state !== "held" && g.ready.length && g.ready.every(p => !p.name));
     return act(`${gs.length} on hold`, async () => {
