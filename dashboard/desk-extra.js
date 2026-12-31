@@ -171,7 +171,7 @@ function fetchDrafts() {
   const el = document.createElement("script"); el.src = "new-drafts.js"; el.onload = () => { if (D) render(); }; document.head.append(el);
   const e2 = document.createElement("script"); e2.src = "brsr-contacts.js"; e2.onload = () => { if (D) render(); }; document.head.append(e2);
 }
-/* ── BRSR contacts (brsr-contacts.js: company, name, email, hold, NSE symbol): added under the Bulk list, skipping anyone already listed ── */
+/* ── BRSR contacts (brsr-contacts.js: company, name, email, hold, NSE symbol, shared): added under the Bulk list, skipping anyone already listed ── */
 function contactsToAdd(bulk, contacts, sentlog) {
   const have = new Set([...bulk.map(r => low(c(r,2))), ...contacts.map(r => low(c(r,7))), ...sentlog.map(r => low(c(r,0)))]);
   return (window.NEW_CONTACTS || []).filter(x => !have.has(low(x[2])));
@@ -183,8 +183,9 @@ async function loadContacts() {
   for (let i = 0; i < list.length; i += 150) {
     const part = list.slice(i, i + 150), a = last + 1 + i, z = a + part.length - 1;
     // Holds first, so a live deal is never listed without its hold.
-    await setValues(`'Bulk list'!P${a}:P${z}`, part.map(x => [x[3] ? "Hold" : ""]));
-    await setValues(`'Bulk list'!A${a}:G${z}`, part.map(x => [x[0], x[1], x[2], "", "", "Listed company (files a BRSR)", "BRSR contact from NSE filings, added 31 Dec. NSE symbol: " + x[4]]));
+    // Shared inboxes (cs@, investors@) are marked valid without a check: the verifier refuses role addresses, and Ruthvik chose on 31 Dec to email them.
+    await setValues(`'Bulk list'!O${a}:P${z}`, part.map(x => [x[5] ? "valid" : "", x[3] ? "Hold" : ""]));
+    await setValues(`'Bulk list'!A${a}:G${z}`, part.map(x => [x[0], x[1], x[2], "", "", "Listed company (files a BRSR)", "BRSR contact from NSE filings, added 31 Dec. NSE symbol: " + x[4] + (x[5] ? ". Shared inbox, not verified; Ruthvik chose to email it" : "")]));
   }
 }
 /* Only rows that are still the same person, not emailed, and still hold the old bulleted text. */
